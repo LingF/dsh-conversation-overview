@@ -7,6 +7,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
@@ -2609,6 +2610,365 @@ function expandWithChildren(node) {
   );
   const scrubbedNames = collect(scrubbedTree, (n) => n.props && n.props.className === "dsov-artifactName").map(rowText);
   assert.deepEqual(scrubbedNames, ["a.ts"], "a scrub point before the change event hides the change row");
+}
+
+/* ---- 22. 宿主 OpenViking 代理：/api/overview.viking --------------------- */
+/* The browser must never talk to OpenViking directly: the host relays reads and
+ * listings with the API key it reads from ~/.openviking. One offline upstream
+ * (listen(0)) records every request so the upstream contract is observable. */
+const hostModule = await import(new URL("../index.js", import.meta.url));
+const HOST = hostModule._internal;
+assert.equal(typeof hostModule.apply, "function", "index.js exports apply");
+assert.equal(HOST.VIKING_PATH, "/api/overview.viking", "host proxy route constant");
+assert.equal(HOST.REVEAL_PATH, "/api/overview.reveal", "reveal route constant stays unchanged");
+
+const upstreamCalls = [];
+let upstreamReply = () => ({ status: 200, body: "{}" });
+const upstream = createServer((request, response) => {
+  upstreamCalls.push({ method: request.method, url: request.url, headers: request.headers });
+  const reply = upstreamReply();
+  response.writeHead(reply.status, { "content-type": "application/json; charset=utf-8" });
+  response.end(reply.body);
+});
+await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+upstream.unref(); // a leaked socket must never hold the test process open
+const upstreamOrigin = `http://127.0.0.1:${upstream.address().port}`;
+const HOST_CFG = { vikingUrl: upstreamOrigin, vikingAccount: "acct-test", vikingUser: "user-test" };
+const HOST_KEY = await HOST.vikingApiKey();
+/* Independent of vikingApiKey(): when a local conf file does carry a key, the
+ * proxy must send one — otherwise a silently null key would slip through. */
+function confCarriesKey() {
+  const sources = [
+    [join(homedir(), ".openviking", "ovcli.conf"), (parsed) => parsed && parsed.api_key],
+    [join(homedir(), ".openviking", "ov.conf"), (parsed) => parsed && parsed.server && parsed.server.root_api_key],
+  ];
+  for (const [file, pick] of sources) {
+    try {
+      const value = pick(JSON.parse(readFileSync(file, "utf8")));
+      if (typeof value === "string" && value.trim() !== "") return true;
+    } catch {
+      /* no such conf file on this machine */
+    }
+  }
+  return false;
+}
+/* one proxy call: returns the browser-side status/body the client would see */
+async function proxy(query, config = HOST_CFG) {
+  const response = await HOST.handleViking(new Request(`http://localhost${HOST.VIKING_PATH}?${new URLSearchParams(query)}`), config);
+  return { status: response.status, text: await response.text() };
+}
+/* the last upstream request, parsed as the URL OpenViking actually receives */
+function lastUpstream() {
+  const call = upstreamCalls[upstreamCalls.length - 1];
+  const target = new URL(call.url, "http://localhost");
+  return { call, target, params: target.searchParams, keys: [...target.searchParams.keys()].sort() };
+}
+const NO_URL_CFG = { vikingUrl: "", vikingAccount: "acct-test", vikingUser: "user-test" };
+
+try {
+  /* read: content/read path, raw=true, config account/user, key header, verbatim body */
+  upstreamCalls.length = 0;
+  const readPayload = JSON.stringify({ status: "ok", result: "# 记忆\n\n正文" });
+  upstreamReply = () => ({ status: 200, body: readPayload });
+  const readUri = "viking://user/demo/memories/preferences/a b.md";
+  const read = await proxy({ op: "read", uri: readUri });
+  assert.equal(read.status, 200, "read relays a 200");
+  assert.equal(read.text, readPayload, "read relays the upstream body byte for byte");
+  assert.equal(upstreamCalls.length, 1, "read issues exactly one upstream call");
+  const readCall = lastUpstream();
+  assert.equal(readCall.call.method, "GET", "the proxy fetches, it does not forward the browser verb");
+  assert.equal(readCall.target.pathname, "/api/v1/content/read", "op=read maps to content/read");
+  assert.equal(readCall.params.get("uri"), readUri, "the viking uri reaches OpenViking undecoded");
+  assert.equal(readCall.params.get("raw"), "true", "content/read asks for the raw markdown");
+  assert.equal(readCall.params.get("account_id"), "acct-test", "account comes from the row config");
+  assert.equal(readCall.params.get("user_id"), "user-test", "user comes from the row config");
+  assert.deepEqual(readCall.keys, ["account_id", "raw", "uri", "user_id"], "no extra upstream parameters");
+  if (HOST_KEY === null) {
+    assert.equal(readCall.call.headers["x-api-key"], undefined, "no key header when neither config file carries one");
+  } else {
+    assert.equal(readCall.call.headers["x-api-key"], HOST_KEY, "the host key is forwarded (never the browser's)");
+  }
+  if (confCarriesKey()) assert.ok(typeof HOST_KEY === "string" && HOST_KEY !== "", "a key on disk must reach the proxy");
+  assert.equal(readCall.call.headers.accept, "application/json", "the proxy asks for JSON");
+
+  /* ls: fs/ls path, no raw, same account/user */
+  upstreamCalls.length = 0;
+  const lsPayload = JSON.stringify({ status: "ok", result: [{ uri: "viking://user/demo/memories/x.md", isDir: false, size: 7 }] });
+  upstreamReply = () => ({ status: 200, body: lsPayload });
+  const ls = await proxy({ op: "ls", uri: "viking://user/demo/memories" });
+  assert.equal(ls.status, 200, "ls relays a 200");
+  assert.equal(ls.text, lsPayload, "ls relays the upstream body byte for byte");
+  const lsCall = lastUpstream();
+  assert.equal(lsCall.target.pathname, "/api/v1/fs/ls", "op=ls maps to fs/ls");
+  assert.equal(lsCall.params.get("uri"), "viking://user/demo/memories");
+  assert.equal(lsCall.params.has("raw"), false, "ls never asks for raw");
+  assert.deepEqual(lsCall.keys, ["account_id", "uri", "user_id"], "ls sends uri + config account/user only");
+
+  /* security regression: a crafting client cannot override account/user from the query */
+  upstreamCalls.length = 0;
+  upstreamReply = () => ({ status: 200, body: lsPayload });
+  await proxy({ op: "ls", uri: "viking://user/demo", account_id: "evil", user_id: "evil" });
+  const evilCall = lastUpstream();
+  assert.equal(evilCall.params.get("account_id"), "acct-test", "query account_id is ignored");
+  assert.equal(evilCall.params.get("user_id"), "user-test", "query user_id is ignored");
+  assert.deepEqual(evilCall.keys, ["account_id", "uri", "user_id"], "the evil parameters are dropped, not appended");
+
+  /* no credentials file at all (auth may be open): proxy without a key header */
+  const realHome = process.env.HOME;
+  upstreamCalls.length = 0;
+  process.env.HOME = join(realHome ?? homedir(), "no-such-home-for-proxy-test");
+  try {
+    assert.equal(await HOST.vikingApiKey(), null, "an empty HOME resolves no key");
+    upstreamReply = () => ({ status: 200, body: lsPayload });
+    const keyless = await proxy({ op: "ls", uri: "viking://user/demo" });
+    assert.equal(keyless.status, 200, "an unauthenticated OpenViking is still proxied");
+    assert.equal(lastUpstream().call.headers["x-api-key"], undefined, "no key header when no conf carries one");
+    assert.equal(lastUpstream().params.get("account_id"), "acct-test");
+  } finally {
+    if (realHome === undefined) delete process.env.HOME;
+    else process.env.HOME = realHome;
+  }
+  assert.equal(await HOST.vikingApiKey(), HOST_KEY, "the real key resolution is restored");
+
+  /* upstream 401 is relayed as HTTP 200 with the JSON envelope intact */
+  upstreamCalls.length = 0;
+  const errorEnvelope = JSON.stringify({ status: "error", error: { message: "Unauthorized: invalid api key" } });
+  upstreamReply = () => ({ status: 401, body: errorEnvelope });
+  const relayed = await proxy({ op: "read", uri: "viking://user/demo/memories/x.md" });
+  assert.equal(relayed.status, 200, "an upstream 401 is not a proxy failure");
+  assert.equal(relayed.text, errorEnvelope, "the upstream error envelope reaches the client verbatim");
+
+  /* proxy-level faults: 400 invalid op / uri, 422 unconfigured, 502 unreachable */
+  upstreamCalls.length = 0;
+  const badOp = await proxy({ op: "delete", uri: "viking://user/demo" });
+  assert.equal(badOp.status, 400);
+  assert.equal(badOp.text, "Invalid viking operation.");
+  const missingOp = await proxy({ uri: "viking://user/demo" });
+  assert.equal(missingOp.status, 400, "a missing op is invalid too");
+  assert.equal(missingOp.text, "Invalid viking operation.");
+  const traversal = await proxy({ op: "read", uri: "/etc/passwd" });
+  assert.equal(traversal.status, 400, "a non-viking uri is rejected");
+  assert.equal(traversal.text, "Invalid viking URI.");
+  const controls = await proxy({ op: "read", uri: "viking://user/demo/a\nb.md" });
+  assert.equal(controls.status, 400, "control characters in the uri are rejected");
+  assert.equal(controls.text, "Invalid viking URI.");
+  const noUrl = await proxy({ op: "read", uri: "viking://user/demo/x.md" }, NO_URL_CFG);
+  assert.equal(noUrl.status, 422);
+  assert.equal(noUrl.text, "OpenViking server URL is not configured.");
+  const unreachable = await proxy({ op: "read", uri: "viking://user/demo/x.md" }, { ...HOST_CFG, vikingUrl: "http://127.0.0.1:1" });
+  assert.equal(unreachable.status, 502, "an unreachable OpenViking is a gateway fault");
+  assert.equal(unreachable.text, "OpenViking server unreachable.");
+  assert.equal(upstreamCalls.length, 0, "a rejected request never reaches OpenViking");
+
+  /* apply() registers both host routes inside one effect, with the right methods */
+  const hostRegistrations = [];
+  const hostDisposers = [];
+  const hostEvents = [];
+  const hostCtx = {
+    on: (event) => {
+      hostEvents.push(event);
+      return () => {};
+    },
+    effect: (fn) => {
+      const dispose = fn();
+      if (typeof dispose === "function") hostDisposers.push(dispose);
+      return typeof dispose === "function" ? dispose : () => {};
+    },
+    connection: {
+      fetch: {
+        register(definition) {
+          hostRegistrations.push(definition);
+          return () => {};
+        },
+      },
+    },
+  };
+  hostModule.apply(hostCtx, HOST_CFG);
+  assert.ok(hostEvents.includes("webserver/index-inject"), "the config injection listener stays registered");
+  assert.equal(hostRegistrations.length, 2, "apply registers exactly two host routes");
+  const vikingRoute = hostRegistrations.find((entry) => entry.path === HOST.VIKING_PATH);
+  const revealRoute = hostRegistrations.find((entry) => entry.path === HOST.REVEAL_PATH);
+  assert.ok(vikingRoute, "the OpenViking proxy route is registered");
+  assert.deepEqual(vikingRoute.methods, ["GET"], "the proxy route is GET");
+  assert.equal(vikingRoute.requestBody, "buffered");
+  assert.ok(revealRoute, "the reveal route is still registered");
+  assert.deepEqual(revealRoute.methods, ["POST"], "the reveal route stays POST");
+  assert.equal(typeof vikingRoute.fetch, "function");
+  assert.equal(hostDisposers.length, 1, "one effect owns both routes");
+  /* the registered handler really is the proxy: a bad op answers 400 without an upstream call */
+  upstreamCalls.length = 0;
+  const routeResponse = await vikingRoute.fetch(new Request(`http://localhost${HOST.VIKING_PATH}?op=bogus&uri=viking://user/demo`));
+  assert.equal(routeResponse.status, 400, "the registered handler runs handleViking");
+  assert.equal(await routeResponse.text(), "Invalid viking operation.");
+  assert.equal(upstreamCalls.length, 0, "the route handler rejected before any upstream call");
+} finally {
+  upstream.closeAllConnections();
+  await new Promise((resolve) => upstream.close(resolve));
+}
+
+/* ---- 23. 客户端记忆读取走同源代理：fetchVikingContent / fetchVikingDir --- */
+const realFetch = globalThis.fetch;
+const stubCalls = [];
+/* Replace the global fetch for these tests only; every call is recorded so the
+ * same-origin proxy contract stays observable. Restored in the finally below. */
+function stubFetch(reply) {
+  globalThis.fetch = async (url, init) => {
+    stubCalls.push({ url: String(url), init });
+    return reply(String(url), init);
+  };
+}
+const stubJson = (value) => new Response(JSON.stringify(value), { status: 200, headers: { "content-type": "application/json" } });
+const requestOf = (index = 0) => new URL(stubCalls[index].url, "http://localhost");
+
+try {
+  /* read success: same-origin proxy, op=read, no account/user in the URL */
+  stubCalls.length = 0;
+  stubFetch(() => stubJson({ status: "ok", result: "# 记忆\n\n正文" }));
+  const memoryUri = "viking://user/demo/memories/preferences/a b.md";
+  const markdown = await T.fetchVikingContent(memoryUri);
+  assert.equal(markdown, "# 记忆\n\n正文", "read returns the markdown payload");
+  assert.equal(stubCalls.length, 1, "one browser request per read");
+  assert.ok(stubCalls[0].url.startsWith("/api/overview.viking?"), `browser hits the same-origin proxy: ${stubCalls[0].url}`);
+  const readRequest = requestOf();
+  assert.equal(readRequest.pathname, "/api/overview.viking");
+  assert.equal(readRequest.searchParams.get("op"), "read");
+  assert.equal(readRequest.searchParams.get("uri"), memoryUri);
+  assert.equal(readRequest.searchParams.has("account_id"), false, "the browser never sends the account");
+  assert.equal(readRequest.searchParams.has("user_id"), false, "the browser never sends the user");
+  assert.equal(stubCalls[0].init.signal, undefined, "no signal when the caller passes none");
+
+  /* directory misread: error.directory tells the viewer to fall back to ls */
+  stubCalls.length = 0;
+  stubFetch(() =>
+    stubJson({
+      status: "error",
+      error: { message: "Directory URI is not readable as a file: viking://user/demo/memories", details: { actual: "directory" } },
+    })
+  );
+  await assert.rejects(
+    () => T.fetchVikingContent("viking://user/demo/memories"),
+    (error) => {
+      assert.match(error.message, /Directory URI is not readable as a file/, "the upstream message is kept");
+      assert.equal(error.directory, true, "error.directory flags the directory branch");
+      return true;
+    },
+    "reading a directory rejects with error.directory"
+  );
+
+  /* the ls it then performs: op=ls, entries mapped and sorted (dirs first, then name) */
+  stubCalls.length = 0;
+  stubFetch(() =>
+    stubJson({
+      status: "ok",
+      result: [
+        { uri: "viking://user/demo/memories/zeta.md", isDir: false, size: 12, modTime: "2026-11-01T00:00:00Z" },
+        { uri: "viking://user/demo/memories/b-dir", isDir: true },
+        { uri: "viking://user/demo/memories/alpha.md", isDir: false, size: 5, modTime: "2026-10-31T00:00:00Z", abstract: "摘要" },
+        { uri: "viking://user/demo/memories/a-dir", isDir: true },
+      ],
+    })
+  );
+  const entries = await T.fetchVikingDir("viking://user/demo/memories");
+  assert.equal(requestOf().searchParams.get("op"), "ls", "directory listing uses op=ls");
+  assert.equal(requestOf().searchParams.get("uri"), "viking://user/demo/memories");
+  assert.equal(requestOf().searchParams.has("account_id"), false, "ls goes through the proxy too");
+  assert.deepEqual(
+    entries.map((entry) => entry.name),
+    ["a-dir", "b-dir", "alpha", "zeta"],
+    "directories first, then by name"
+  );
+  const dirEntry = entries[0];
+  assert.equal(dirEntry.uri, "viking://user/demo/memories/a-dir");
+  assert.equal(dirEntry.isDir, true);
+  assert.equal(dirEntry.size, null, "a missing size reads as null");
+  assert.equal(dirEntry.time, 0, "a missing modTime reads as 0");
+  assert.equal(dirEntry.abstract, undefined, "a missing abstract stays undefined");
+  const alpha = entries.find((entry) => entry.name === "alpha");
+  assert.deepEqual(
+    alpha,
+    {
+      uri: "viking://user/demo/memories/alpha.md",
+      name: "alpha",
+      isDir: false,
+      size: 5,
+      time: Date.parse("2026-10-31T00:00:00Z"),
+      abstract: "摘要",
+    },
+    "an entry is mapped to the view model"
+  );
+
+  /* proxy route not ready: 404 means "restart DSH" */
+  stubCalls.length = 0;
+  stubFetch(() => new Response("", { status: 404 }));
+  T.__setRuntime({ t: (key) => (typeof T.zh[key] === "string" ? T.zh[key] : key), ctx: null });
+  await assert.rejects(
+    () => T.fetchVikingContent("viking://user/demo/memories/x.md"),
+    (error) => {
+      assert.equal(error.message, T.zh["viking.proxyRestart"], "404 maps to the localized restart hint");
+      return true;
+    },
+    "a missing proxy route asks for a restart"
+  );
+  T.__setRuntime(null);
+  await assert.rejects(
+    () => T.fetchVikingContent("viking://user/demo/memories/x.md"),
+    (error) => {
+      assert.equal(error.message, "viking.proxyRestart", "without a locale the raw key is the fallback");
+      return true;
+    },
+    "the restart hint falls back to the dictionary key"
+  );
+
+  /* other proxy failures: short text body wins, an empty body yields HTTP <status> */
+  stubFetch(() => new Response("proxy route is disabled", { status: 503 }));
+  await assert.rejects(
+    () => T.fetchVikingContent("viking://user/demo/memories/x.md"),
+    (error) => {
+      assert.equal(error.message, "proxy route is disabled", "a short proxy body is the message");
+      return true;
+    }
+  );
+  stubFetch(() => new Response("", { status: 500 }));
+  await assert.rejects(
+    () => T.fetchVikingContent("viking://user/demo/memories/x.md"),
+    (error) => {
+      assert.equal(error.message, "HTTP 500", "an empty proxy body falls back to the status");
+      return true;
+    }
+  );
+
+  /* read error envelope: upstream message, not a directory */
+  stubFetch(() => stubJson({ status: "error", error: { message: "Blocked: no access to this memory" } }));
+  await assert.rejects(
+    () => T.fetchVikingContent("viking://user/demo/memories/x.md"),
+    (error) => {
+      assert.equal(error.message, "Blocked: no access to this memory", "the upstream read error surfaces verbatim");
+      assert.equal(error.directory, false, "a plain error is not the directory branch");
+      return true;
+    }
+  );
+
+  /* ls error envelope: upstream message, else the generic "error" */
+  stubCalls.length = 0;
+  stubFetch(() => stubJson({ status: "error", error: { message: "Permission denied: viking://user/demo" } }));
+  await assert.rejects(
+    () => T.fetchVikingDir("viking://user/demo/memories"),
+    (error) => {
+      assert.equal(error.message, "Permission denied: viking://user/demo", "the upstream ls error surfaces verbatim");
+      return true;
+    }
+  );
+  stubFetch(() => stubJson({ status: "error" }));
+  await assert.rejects(
+    () => T.fetchVikingDir("viking://user/demo/memories"),
+    (error) => {
+      assert.equal(error.message, "error", "a bare error envelope reads as error");
+      return true;
+    }
+  );
+} finally {
+  globalThis.fetch = realFetch;
+  T.__setRuntime(null);
 }
 
 console.log("\nALL TESTS PASSED");

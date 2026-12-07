@@ -29,7 +29,11 @@ const Config = z.object({
 
 /** Authenticated POST route revealing one viking:// directory or skill folder in the system file manager. */
 const REVEAL_PATH = "/api/overview.reveal";
+/** Authenticated GET route proxying OpenViking JSON reads with the host's API key. */
+const VIKING_PATH = "/api/overview.viking";
 const VIKING_SCHEME = "viking://";
+/** Read/list timeout for the OpenViking proxy; a stuck server must not hold the browser tab open. */
+const VIKING_TIMEOUT_MS = 20_000;
 
 /* ------------------------------------------------------------------ */
 /* OpenViking storage mapping                                          */
@@ -240,9 +244,106 @@ async function handleReveal(request) {
   return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
 }
 
+/* ------------------------------------------------------------------ */
+/* OpenViking JSON proxy                                               */
+/* ------------------------------------------------------------------ */
+
+let vikingKeyCache = { stamp: "", key: null };
+
+/**
+ * The OpenViking API key: `api_key` in ~/.openviking/ovcli.conf, else
+ * `server.root_api_key` in ov.conf. Cached by both files' mtime+size so a
+ * rotated key applies on the next request instead of needing a restart.
+ * @returns the key, or null when neither file carries one (auth may be open).
+ */
+async function vikingApiKey() {
+  const cliConf = join(homedir(), ".openviking", "ovcli.conf");
+  const serverConf = join(homedir(), ".openviking", "ov.conf");
+  const stampOf = async (file) => {
+    try {
+      const info = await stat(file);
+      return `${info.mtimeMs}:${info.size}`;
+    } catch {
+      return "-";
+    }
+  };
+  const stamp = `${await stampOf(cliConf)}|${await stampOf(serverConf)}`;
+  if (vikingKeyCache.stamp !== stamp) {
+    const usable = (value) => (typeof value === "string" && value.trim() !== "" ? value.trim() : null);
+    let key = null;
+    try {
+      const parsed = JSON.parse(await readFile(cliConf, "utf8"));
+      key = usable(parsed && parsed.api_key);
+    } catch {
+      /* no CLI credentials file */
+    }
+    if (key === null) {
+      try {
+        const parsed = JSON.parse(await readFile(serverConf, "utf8"));
+        key = usable(parsed && parsed.server && parsed.server.root_api_key);
+      } catch {
+        /* no server config */
+      }
+    }
+    vikingKeyCache = { stamp, key };
+  }
+  return vikingKeyCache.key;
+}
+
+/**
+ * Proxy one OpenViking JSON operation through the host, so the API key never
+ * reaches the browser: `op=read` maps to content/read, `op=ls` to fs/ls. The
+ * account/user come from the row config, never from the query string.
+ * An upstream reply is relayed verbatim with status 200 — its own
+ * `{status, error}` envelope carries any failure, exactly as before the
+ * proxy — while proxy-level faults answer 400/422/502.
+ */
+async function handleViking(request, config) {
+  const query = new URL(request.url, "http://localhost").searchParams;
+  const op = query.get("op");
+  if (op !== "read" && op !== "ls") return new Response("Invalid viking operation.", { status: 400 });
+  const uri = query.get("uri");
+  if (typeof uri !== "string" || !uri.startsWith(VIKING_SCHEME) || /[\u0000-\u001f]/.test(uri)) {
+    return new Response("Invalid viking URI.", { status: 400 });
+  }
+  const base = typeof config.vikingUrl === "string" ? config.vikingUrl.replace(/\/+$/, "") : "";
+  if (base === "") return new Response("OpenViking server URL is not configured.", { status: 422 });
+  let target;
+  try {
+    target = new URL(`${base}${op === "read" ? "/api/v1/content/read" : "/api/v1/fs/ls"}`);
+  } catch {
+    return new Response("OpenViking server URL is invalid.", { status: 422 });
+  }
+  target.searchParams.set("uri", uri);
+  if (op === "read") target.searchParams.set("raw", "true");
+  if (typeof config.vikingAccount === "string" && config.vikingAccount !== "") target.searchParams.set("account_id", config.vikingAccount);
+  if (typeof config.vikingUser === "string" && config.vikingUser !== "") target.searchParams.set("user_id", config.vikingUser);
+  const headers = { accept: "application/json" };
+  const key = await vikingApiKey();
+  if (key !== null) headers["x-api-key"] = key;
+  const timeout = typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(VIKING_TIMEOUT_MS) : undefined;
+  let signal = timeout;
+  if (timeout !== undefined && request.signal && typeof AbortSignal.any === "function") signal = AbortSignal.any([request.signal, timeout]);
+  let response;
+  try {
+    response = await fetch(target, { headers, signal });
+  } catch {
+    return new Response("OpenViking server unreachable.", { status: 502 });
+  }
+  const body = await response.text().catch(() => "");
+  return new Response(body, {
+    status: 200,
+    headers: {
+      "content-type": response.headers.get("content-type") ?? "application/json; charset=utf-8",
+      "cache-control": "no-store",
+    },
+  });
+}
+
 /**
  * Embed the validated display preferences in served browser pages and
- * register the desktop reveal route inside the connection's auth fence.
+ * register the desktop reveal and OpenViking proxy routes inside the
+ * connection's auth fence.
  * @param ctx - Host context serving browser pages.
  * @param config - Row config validated against {@link Config}.
  */
@@ -257,14 +358,28 @@ function apply(ctx, config) {
   const connection = ctx.connection;
   if (connection && connection.fetch && typeof connection.fetch.register === "function") {
     ctx.effect(() => {
-      const unregister = connection.fetch.register({
-        path: REVEAL_PATH,
-        methods: ["POST"],
-        requestBody: "buffered",
-        fetch: (request) => handleReveal(request),
-      });
-      return typeof unregister === "function" ? unregister : undefined;
-    }, "conversation-overview: desktop reveal route");
+      const disposers = [
+        connection.fetch.register({
+          path: REVEAL_PATH,
+          methods: ["POST"],
+          requestBody: "buffered",
+          fetch: (request) => handleReveal(request),
+        }),
+        connection.fetch.register({
+          path: VIKING_PATH,
+          methods: ["GET"],
+          requestBody: "buffered",
+          fetch: (request) => handleViking(request, config),
+        }),
+      ].filter((dispose) => typeof dispose === "function");
+      return () => {
+        for (const dispose of disposers) {
+          Promise.resolve()
+            .then(() => dispose())
+            .catch(() => {});
+        }
+      };
+    }, "conversation-overview: desktop reveal and OpenViking proxy routes");
   }
 }
 
@@ -273,5 +388,15 @@ export const inject = ["connection"];
 
 export { Config, apply };
 
-/** Test-only surface: disk mapping and discovery without the desktop spawn. */
-export const _internal = { vikingStorageRoot, resolveVikingTarget, skillRoots, isSafeSegment, REVEAL_PATH, Config };
+/** Test-only surface: disk mapping, discovery, and the OpenViking proxy without the desktop spawn. */
+export const _internal = {
+  vikingStorageRoot,
+  resolveVikingTarget,
+  skillRoots,
+  isSafeSegment,
+  vikingApiKey,
+  handleViking,
+  REVEAL_PATH,
+  VIKING_PATH,
+  Config,
+};

@@ -77,7 +77,7 @@ window.__ModuleLoader__.load({
     const RELEASE_TAGS_API_URL = "https://api.github.com/repos/LingF/dsh-conversation-overview/tags?per_page=100";
     const TAGS_URL = "https://github.com/LingF/dsh-conversation-overview/tags";
     /* keep in sync with package.json */
-    const PLUGIN_VERSION = "1.8.0";
+    const PLUGIN_VERSION = "1.8.1";
     const LATEST_CACHE_KEY = "dsh.conversationOverview.latestRelease";
     const LATEST_CACHE_TTL = 6 * 60 * 60 * 1000;
     const latestStore = { tag: null, via: "release", loaded: false, inflight: null };
@@ -334,7 +334,7 @@ window.__ModuleLoader__.load({
       "settings.vikingUrl": "服务地址",
       "settings.vikingAccount": "账号",
       "settings.vikingUser": "用户",
-      "settings.vikingNote": "引用中的 viking:// 记忆可点击，在侧边栏标签页中预览其 markdown 内容。",
+      "settings.vikingNote": "引用中的 viking:// 记忆可点击，在侧边栏标签页中预览其 markdown 内容。内容由宿主代理读取，API Key 只留在本机（~/.openviking/ovcli.conf）。",
       "settings.vikingOffNote": "已关闭：引用中的 viking:// 记忆不再可点击预览。",
       "viking.loading": "正在加载记忆内容…",
       "viking.error": "无法加载记忆内容",
@@ -362,6 +362,7 @@ window.__ModuleLoader__.load({
       "viking.revealHint": "打开目录",
       "viking.revealFailed": "打开目录失败",
       "viking.revealRestart": "宿主路由未就绪，请重启 DSH 后重试",
+      "viking.proxyRestart": "记忆服务代理未就绪，请重启 DSH 后重试",
       "artifact.conclusion": "结论",
       "artifact.conclusionTurn": "第 {n} 轮结论",
       "artifact.conclusionChars": "{n} 字",
@@ -680,7 +681,7 @@ window.__ModuleLoader__.load({
       "settings.vikingUrl": "Server URL",
       "settings.vikingAccount": "Account",
       "settings.vikingUser": "User",
-      "settings.vikingNote": "viking:// memories in References become clickable and preview their markdown in a sidebar tab.",
+      "settings.vikingNote": "viking:// memories in References become clickable and preview their markdown in a sidebar tab. The Host proxies the read, so the API key stays on this machine (~/.openviking/ovcli.conf).",
       "settings.vikingOffNote": "Off: viking:// memories in References are no longer clickable.",
       "viking.loading": "Loading memory content…",
       "viking.error": "Could not load the memory content",
@@ -708,6 +709,7 @@ window.__ModuleLoader__.load({
       "viking.revealHint": "Open directory",
       "viking.revealFailed": "Could not open the directory",
       "viking.revealRestart": "Host route not ready — restart DSH and try again",
+      "viking.proxyRestart": "Memory proxy not ready — restart DSH and try again",
       "artifact.conclusion": "Conclusion",
       "artifact.conclusionTurn": "Turn {n} conclusion",
       "artifact.conclusionChars": "{n} chars",
@@ -1620,30 +1622,36 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** Same-origin Host route that reaches OpenViking with the host's API key. */
+    const VIKING_PROXY_PATH = "/api/overview.viking";
+
+    /** Run one OpenViking JSON operation through the Host proxy; op is "read" or "ls". */
+    async function fetchVikingJson(op, uri, signal) {
+      const params = new URLSearchParams({ op, uri });
+      const response = await fetch(`${VIKING_PROXY_PATH}?${params}`, { signal });
+      if (!response.ok) {
+        if (response.status === 404) throw new Error(translate("viking.proxyRestart"));
+        const detail = await response.text().catch(() => "");
+        throw new Error(detail !== "" && detail.length < 200 ? detail : `HTTP ${response.status}`);
+      }
+      return response.json().catch(() => null);
+    }
+
     /** Fetch raw markdown for a viking:// URI; directory URIs reject with error.directory. */
-    async function fetchVikingContent(uri, cfg, signal) {
-      const params = new URLSearchParams({ uri, raw: "true" });
-      if (cfg.vikingAccount !== "") params.set("account_id", cfg.vikingAccount);
-      if (cfg.vikingUser !== "") params.set("user_id", cfg.vikingUser);
-      const response = await fetch(`${cfg.vikingUrl}/api/v1/content/read?${params}`, { signal });
-      const value = await response.json().catch(() => null);
+    async function fetchVikingContent(uri, signal) {
+      const value = await fetchVikingJson("read", uri, signal);
       if (isRecord(value) && value.status === "ok" && typeof value.result === "string") return value.result;
       const failure = isRecord(value) && isRecord(value.error) ? value.error : null;
       const details = failure !== null && isRecord(failure.details) ? failure.details : null;
-      const message = failure !== null && typeof failure.message === "string" && failure.message !== "" ? failure.message : `HTTP ${response.status}`;
+      const message = failure !== null && typeof failure.message === "string" && failure.message !== "" ? failure.message : "error";
       const error = new Error(message);
       error.directory = (details !== null && details.actual === "directory") || /Directory URI/i.test(message);
       throw error;
     }
 
-    /** List one viking:// directory through the fs API; entries are {uri, name, isDir, size, time, abstract}. */
-    async function fetchVikingDir(uri, cfg, signal) {
-      const params = new URLSearchParams({ uri });
-      if (cfg.vikingAccount !== "") params.set("account_id", cfg.vikingAccount);
-      if (cfg.vikingUser !== "") params.set("user_id", cfg.vikingUser);
-      const response = await fetch(`${cfg.vikingUrl}/api/v1/fs/ls?${params}`, { signal });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const value = await response.json();
+    /** List one viking:// directory through the Host proxy; entries are {uri, name, isDir, size, time, abstract}. */
+    async function fetchVikingDir(uri, signal) {
+      const value = await fetchVikingJson("ls", uri, signal);
       if (!isRecord(value) || value.status !== "ok" || !Array.isArray(value.result)) {
         throw new Error(isRecord(value) && isRecord(value.error) && typeof value.error.message === "string" ? value.error.message : "error");
       }
@@ -8021,17 +8029,16 @@ function FileTypeIcon(props) {
         if (!uri) return undefined;
         const controller = typeof AbortController === "function" ? new AbortController() : null;
         const signal = controller ? controller.signal : undefined;
-        const cfg = readConfig();
         setState({ status: "loading", mode: "file", text: "", entries: [], error: "", directory: false });
         (async () => {
           try {
-            const text = await fetchVikingContent(uri, cfg, signal);
+            const text = await fetchVikingContent(uri, signal);
             setState({ status: "ready", mode: "file", text, entries: [], error: "", directory: false });
           } catch (error) {
             if (error && error.name === "AbortError") return;
             if (error && error.directory === true) {
               try {
-                const entries = await fetchVikingDir(uri, cfg, signal);
+                const entries = await fetchVikingDir(uri, signal);
                 setState({ status: "ready", mode: "dir", text: "", entries, error: "", directory: true });
               } catch (dirError) {
                 if (dirError && dirError.name === "AbortError") return;
@@ -10580,6 +10587,8 @@ html[data-dsov-quicknav="off"] nav:has(button[data-index][aria-label]),html[data
       vikingIsDir,
       normalizeSelection,
       vikingParentUri,
+      fetchVikingContent,
+      fetchVikingDir,
       rememberContextPreview,
       readContextPreview,
       contextPreviewAddress,

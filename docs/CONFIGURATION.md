@@ -37,4 +37,8 @@
 
 ## OpenViking 记忆预览
 
-`vikingPreview` 打开后，「引用」里的 `viking://` 记忆可在侧边栏内预览，需要先填 `vikingUrl`、`vikingAccount`、`vikingUser`；未填账户/用户时该功能保持隐藏而不是报错。
+`vikingPreview` 打开后，「引用」里的 `viking://` 记忆可在侧边栏内预览，需要先填 `vikingUrl`、`vikingAccount`、`vikingUser`。
+
+读取由宿主代理完成（同源 `GET /api/overview.viking`，对上游 `content/read` 与 `fs/ls`）：API Key 由宿主从本机 `~/.openviking/ovcli.conf` 的 `api_key` 读取，没有该项时回退 `~/.openviking/ov.conf` 的 `server.root_api_key`，不经过浏览器。`vikingAccount` / `vikingUser` 也由宿主填入请求参数，留空时 OpenViking 的 trusted 模式会拒绝请求，预览页会显示服务端原话。
+
+代理路由在宿主启动时注册：升级插件或改了宿主端之后需要重启一次 `dsh`，否则预览会提示「记忆服务代理未就绪」。

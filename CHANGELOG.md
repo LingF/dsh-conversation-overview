@@ -2,6 +2,19 @@
 
 插件每次发布都会更新本文件。当前版本见 `package.json`，或看 [最新发布](https://github.com/LingF/dsh-conversation-overview/releases)。
 
+## 1.8.1 — 2026-12-07
+
+**修复**
+
+- 记忆预览在 OpenViking 0.5.6 及以后必定失败（「无法加载记忆内容」）：此前浏览器直连 `/api/v1/content/read` 与 `/api/v1/fs/ls`，两个请求都不带 `X-API-Key`，服务端在 trusted 模式下统一回 401。现在改由宿主同源代理 `/api/overview.viking` 转发，Key 由宿主从 `~/.openviking/ovcli.conf` 的 `api_key` 读取（没有时回退 `~/.openviking/ov.conf` 的 `server.root_api_key`），不进入浏览器；两个文件的 mtime 变化即生效，换 Key 不用重启。
+- 账户与用户改由宿主按插件配置填入请求，浏览器不再传 `account_id`/`user_id`（传了也会被忽略）；上游的错误信封原样回传，预览页直接显示服务端原话（Key 无效、账户缺失等），不再是 `HTTP 400`。
+- 宿主尚未重启（代理路由不存在）时，预览提示「记忆服务代理未就绪，请重启 DSH 后重试」，而不是笼统的加载失败。
+
+**说明**
+
+- 目录预览逻辑不变：读取目录 URI 仍按上游的 `details.actual = "directory"` 回退到 `fs/ls` 列表；代理对上游回复一律以 200 转发，由包体承载成功或失败。
+- 设置页的说明补了一句：内容由宿主代理读取，API Key 只留在本机。
+
 ## 1.8.0 — 2026-11-13
 
 **新增**
