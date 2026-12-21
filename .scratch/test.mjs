@@ -2404,6 +2404,166 @@ for (const log of logs) console.log(`  ${log}`);
   assert.ok(rawText(thinkingLive).includes("正在生成"), "thinking-only turn reads as generating");
   assert.equal(thinkingLive.props["data-state"], "running", "thinking-only turn stays in the running state");
 
+  /* expanded step body: the call's own purpose sentence leads the panel.
+     Expansion is a hook (`teamExpanded`), so the first click stores the override
+     and the second pass must reuse the same slots instead of resetting them. */
+  const purposeStep = (over) => ({
+    callId: "u1",
+    name: "bash",
+    seq: 1,
+    detail: "跑离线测试",
+    full: "npm test",
+    purpose: "跑离线测试并核对输出",
+    result: "ALL TESTS PASSED",
+    time: now - 3000,
+    endTime: 0,
+    done: false,
+    error: false,
+    ...over,
+  });
+  const renderStepView = (steps) => {
+    /* cursors/nodes only: hook slots survive so the stored expansion is read back */
+    cursors.clear();
+    nodes.length = 0;
+    visit({
+      type: P.ProgressSection,
+      props: {
+        summary: summaryOf({ todos: null, steps, stepsAll: steps }),
+        goal: null,
+        t: pt,
+        waiting: false,
+        running: false,
+        cfg: {},
+        asOf: null,
+        introSeq: 0,
+      },
+      children: [],
+    });
+  };
+  const openStepBody = () => {
+    const swaps = ofClass("dsov-stepIconSwap");
+    assert.equal(swaps.length, 1, "one step exposes one expand affordance");
+    swaps[0].props.onClick({ stopPropagation() {} });
+  };
+  const freshStepView = (steps) => {
+    for (const slots of slotsByType.values()) slots.length = 0;
+    cursors.clear();
+    nodes.length = 0;
+    renderStepView(steps);
+    return steps;
+  };
+
+  /* running step with a purpose: the summary is the first block, before command/output */
+  freshStepView([purposeStep()]);
+  assert.equal(ofClass("dsov-stepBody").length, 0, "a collapsed step hides its body");
+  openStepBody();
+  renderStepView([purposeStep()]);
+  const purposeBody = ofClass("dsov-stepBody");
+  assert.equal(purposeBody.length, 1, "expanding the step reveals its body");
+  const purposeBlocks = ofClass("dsov-stepBodyPurpose");
+  assert.equal(purposeBlocks.length, 1, "the expanded body carries the purpose block");
+  assert.equal(ofClass("dsov-stepBodyPurposeLabel").length, 1, "the purpose block is labelled");
+  const purposeText = rawText(purposeBlocks[0]);
+  assert.ok(purposeText.includes(P.zh["progress.stepPurpose"]), `purpose label uses the dictionary: ${purposeText}`);
+  assert.ok(purposeText.includes("作用"), `purpose label is 「作用」: ${purposeText}`);
+  assert.ok(purposeText.includes("跑离线测试并核对输出"), `purpose block carries the summary text: ${purposeText}`);
+  const bodySequence = purposeBody[0].children
+    .filter((child) => child && child.props && typeof child.props.className === "string")
+    .map((child) => child.props.className);
+  assert.equal(bodySequence[0], "dsov-stepBodyPurpose", `the purpose block leads the expanded body: ${bodySequence.join(",")}`);
+  assert.ok(bodySequence.indexOf("dsov-stepBodySec") > 0, "command/output sections follow the purpose block");
+  const bodySections = ofClass("dsov-stepBodySec");
+  assert.equal(bodySections.length, 2, "command and output sections still render");
+  const bodySectionText = bodySections.map((node) => rawText(node)).join("\n");
+  assert.ok(bodySectionText.includes(P.zh["progress.stepCommand"]) && bodySectionText.includes("npm test"), `the command section keeps the command: ${bodySectionText}`);
+  assert.ok(bodySectionText.includes(P.zh["progress.stepResult"]) && bodySectionText.includes("ALL TESTS PASSED"), `the output section keeps the result: ${bodySectionText}`);
+
+  /* a step without a purpose keeps its body, just without the summary line */
+  const plainSteps = freshStepView([{ callId: "u2", name: "read", seq: 2, detail: "a.md", full: "a.md", time: now - 2000, endTime: now - 1500, done: true, error: false }]);
+  assert.equal(ofClass("dsov-stepBodyPurpose").length, 0, "a collapsed step renders no purpose block");
+  openStepBody();
+  renderStepView(plainSteps);
+  assert.equal(ofClass("dsov-stepBody").length, 1, "a step without a purpose still expands");
+  assert.equal(ofClass("dsov-stepBodyPurpose").length, 0, "no purpose block when the call has none");
+  assert.ok(rawText(ofClass("dsov-stepBody")[0]).includes("a.md"), "the command section survives without a purpose");
+
+  /* a finished step keeps the summary: the purpose is not a live-only cue */
+  const donePurposeSteps = freshStepView([purposeStep({ callId: "u3", done: true, endTime: now - 1000, result: "done" })]);
+  openStepBody();
+  renderStepView(donePurposeSteps);
+  const donePurpose = ofClass("dsov-stepBodyPurpose");
+  assert.equal(donePurpose.length, 1, "a completed step still shows its purpose");
+  assert.ok(rawText(donePurpose[0]).includes("跑离线测试并核对输出"), "the completed step keeps the summary text");
+
+  /* a gated step: purpose leads, the approval block follows it, command/output last.
+     A pending approval opens the parent body on its own, so no click is needed. */
+  const gatedSteps = freshStepView([
+    purposeStep({ callId: "g1" }),
+    {
+      callId: "approval-a1",
+      name: "approval",
+      parentCallId: "g1",
+      detail: "bash",
+      full: "bash · 写生产文件",
+      approvalTool: "bash",
+      approvalReason: "写生产文件",
+      time: now - 2500,
+      done: false,
+      error: false,
+    },
+  ]);
+  const gatedBody = ofClass("dsov-stepBody");
+  assert.equal(gatedBody.length, 1, "a pending approval opens the gated step body");
+  const gatedSequence = gatedBody[0].children
+    .filter((child) => child && child.props && typeof child.props.className === "string")
+    .map((child) => child.props.className);
+  assert.equal(gatedSequence[0], "dsov-stepBodyPurpose", `the purpose still leads a gated body: ${gatedSequence.join(",")}`);
+  const approvalIndex = gatedSequence.indexOf("dsov-stepApproval");
+  assert.ok(approvalIndex > 0, `the approval block follows the purpose: ${gatedSequence.join(",")}`);
+  assert.ok(approvalIndex < gatedSequence.indexOf("dsov-stepBodySec"), `the approval block precedes command/output: ${gatedSequence.join(",")}`);
+  assert.equal(ofClass("dsov-stepApproval").length, 1, "the gated step still renders its approval block");
+  assert.ok(rawText(gatedBody[0]).includes("跑离线测试并核对输出"), "the gated body keeps the purpose text");
+
+  /* a tool whose only argument is its own description: the command section would
+     print the same sentence twice, so it is dropped and only the purpose stays */
+  const describeOnlyStep = (over) => ({
+    callId: "d1",
+    name: "task",
+    seq: 3,
+    detail: "只写描述",
+    full: "只写描述",
+    purpose: "只写描述",
+    result: "",
+    time: now - 1000,
+    endTime: 0,
+    done: false,
+    error: false,
+    ...over,
+  });
+  const dedupeSteps = freshStepView([describeOnlyStep()]);
+  openStepBody();
+  renderStepView(dedupeSteps);
+  const dedupePurpose = ofClass("dsov-stepBodyPurpose");
+  assert.equal(dedupePurpose.length, 1, "a description-only tool still shows its purpose");
+  assert.equal(ofClass("dsov-stepBodyPurposeText").length, 1, "the purpose block carries one text node");
+  assert.equal(rawText(ofClass("dsov-stepBodyPurposeText")[0]), "只写描述", "the purpose text is the description");
+  assert.ok(rawText(dedupePurpose[0]).includes(P.zh["progress.stepPurpose"]), `the purpose block is still labelled: ${rawText(dedupePurpose[0])}`);
+  assert.equal(ofClass("dsov-stepBodySec").length, 0, "a command equal to the purpose is not printed a second time");
+  assert.ok(!rawText(ofClass("dsov-stepBody")[0]).includes(P.zh["progress.stepCommand"]), "the command label is absent");
+
+  /* same call with a result: only the output section comes back */
+  const describeWithResultSteps = freshStepView([describeOnlyStep({ callId: "d2", result: "ok" })]);
+  openStepBody();
+  renderStepView(describeWithResultSteps);
+  assert.equal(ofClass("dsov-stepBodyPurpose").length, 1, "the purpose survives beside the output");
+  const dedupeSections = ofClass("dsov-stepBodySec");
+  assert.equal(dedupeSections.length, 1, "only the output section renders when the command duplicates the purpose");
+  assert.equal(rawText(ofClass("dsov-stepBodyLabel")[0]), P.zh["progress.stepResult"], "the surviving section is labelled as output");
+  assert.equal(rawText(ofClass("dsov-stepBodyText")[0]), "ok", "the output text renders");
+  assert.ok(!rawText(dedupeSections[0]).includes(P.zh["progress.stepCommand"]), "no command label on the surviving section");
+  assert.equal(ofClass("dsov-stepBodyPurposeText").length, 1, "the purpose is still printed once");
+  assert.equal(rawText(ofClass("dsov-stepBodyPurposeText")[0]), "只写描述", "the purpose text is unchanged");
+
   /* CSS: amplified enter/exit, conveyor nudge, spotlight, completion pop, live cues */
   const flat = clientSource.replace(/\n/g, "");
   assert.ok(flat.includes("@keyframes dsov-liveSweep"), "live sweep keyframe exists");
@@ -2969,6 +3129,1168 @@ try {
 } finally {
   globalThis.fetch = realFetch;
   T.__setRuntime(null);
+}
+
+/* ---- 24. 步骤作用摘要与弹层点击归属 ------------------------------------ */
+{
+  /* A. popoverPressStays: because both panels portal to the body, the wrapper
+     around the pill can never be their parent — only the panel ref and the
+     anchor ref decide whether a press keeps the popover open. */
+  assert.equal(typeof T.popoverPressStays, "function", "popoverPressStays is exported for the click contract");
+  const insidePanel = { id: "panel-row" };
+  const insideAnchor = { id: "pill" };
+  const outside = { id: "elsewhere" };
+  const fakeAnchor = { contains: (target) => target === insideAnchor };
+  const fakePanel = { contains: (target) => target === insidePanel };
+  assert.equal(T.popoverPressStays(fakeAnchor, fakePanel, insidePanel), true, "a press inside the panel keeps it open");
+  assert.equal(T.popoverPressStays(fakeAnchor, fakePanel, insideAnchor), true, "a press on the anchor pill keeps it open");
+  assert.equal(T.popoverPressStays(fakeAnchor, fakePanel, outside), false, "an outside press dismisses the popover");
+  assert.equal(T.popoverPressStays(fakeAnchor, null, insideAnchor), true, "a panel that is not mounted yet still matches the anchor");
+  assert.equal(T.popoverPressStays(fakeAnchor, null, insidePanel), false, "an unmounted panel cannot claim a press");
+  assert.equal(T.popoverPressStays(null, fakePanel, insideAnchor), false, "a missing anchor is simply no hit");
+  assert.doesNotThrow(() => T.popoverPressStays(null, undefined, outside), "null anchor/panel never throws");
+  assert.equal(T.popoverPressStays(null, undefined, outside), false, "no anchor and no panel means outside");
+  assert.equal(T.popoverPressStays({}, {}, insidePanel), false, "objects without contains are ignored");
+  assert.equal(T.popoverPressStays({ contains: null }, { contains: "x" }, insideAnchor), false, "non-function contains is ignored, not called");
+
+  /* the refs moved from the toolbar wrapper onto the portaled panels themselves */
+  const flatPop = clientSource.replace(/\n/g, "");
+  assert.ok(flatPop.includes('className: "dsov-errPop", ref: err.popRef'), "the failure panel owns its own ref");
+  assert.ok(flatPop.includes('className: "dsov-morePop", ref: more.popRef'), "the 「更多」 panel owns its own ref");
+  assert.ok(!/className: "dsov-statWrap"[^}]*ref:/.test(flatPop), "the stat wrapper no longer carries a popover ref");
+  assert.ok(/\.dsov-errPop\{[^}]*user-select:text/.test(flatPop), "failure details stay text-selectable");
+  assert.ok(/\.dsov-morePop\{[^}]*user-select:text/.test(flatPop), "the session-stat panel stays text-selectable");
+  assert.ok(
+    flatPop.includes("if (popoverPressStays(anchorRef.current, popRef.current, event.target)) return;"),
+    "the outside-press handler asks popoverPressStays before closing"
+  );
+
+  /* B. stepPurpose: the tool call's own description, first non-empty line, capped */
+  assert.equal(T.stepPurpose("bash", { command: "npm test", description: "跑离线测试" }), "跑离线测试", "a bash description becomes the purpose");
+  assert.equal(T.stepPurpose("bash", { description: "\n  \n跑离线测试\nnpm test" }), "跑离线测试", "the first non-empty line wins over leading blanks");
+  assert.equal(T.stepPurpose("bash", { description: "  跑离线测试  " }), "跑离线测试", "the kept line is trimmed");
+  assert.equal(T.stepPurpose("bash", { description: "第一行\r\n第二行" }), "第一行", "CRLF descriptions keep only the first line");
+  assert.equal(T.stepPurpose("bash", { description: " \n\t \r\n " }), "", "a whitespace-only description yields no purpose");
+  assert.equal(T.stepPurpose("bash", { description: "" }), "", "an empty description yields no purpose");
+  const longPurpose = "测".repeat(161);
+  const clippedPurpose = T.stepPurpose("bash", { description: longPurpose });
+  assert.equal(clippedPurpose.length, 160, "an over-long purpose is capped at 160 chars");
+  assert.ok(clippedPurpose.endsWith("…"), "the capped purpose ends with an ellipsis");
+  assert.equal(clippedPurpose, `${"测".repeat(159)}…`, "the cap keeps 159 chars plus the ellipsis");
+  const exactPurpose = "测".repeat(160);
+  assert.equal(T.stepPurpose("bash", { description: exactPurpose }), exactPurpose, "exactly 160 chars is left alone");
+  /* the cap counts code points, so an astral character is never cut in half */
+  const emoji = "😀";
+  const clippedEmoji = T.stepPurpose("bash", { description: emoji.repeat(161) });
+  assert.equal(Array.from(clippedEmoji).length, 160, "the cap counts 160 code points, not UTF-16 units");
+  assert.ok(clippedEmoji.endsWith("…"), "the capped emoji purpose ends with an ellipsis");
+  assert.equal(clippedEmoji, `${emoji.repeat(159)}…`, "the cap keeps 159 whole emoji plus the ellipsis");
+  assert.equal(clippedEmoji.split(emoji).join(""), "…", "nothing but the ellipsis survives besides whole emoji");
+  assert.ok(!/[\uD800-\uDFFF]/.test(clippedEmoji.split(emoji).join("")), "the cut leaves no isolated surrogate half");
+  assert.equal(T.stepPurpose("bash", { description: emoji.repeat(160) }), emoji.repeat(160), "160 emoji are left alone");
+  assert.equal(Array.from(T.stepPurpose("bash", { description: emoji.repeat(160) })).length, 160, "160 emoji stay 160 code points");
+  /* a mixed cap: CJK + emoji still counts code points */
+  const mixedEmoji = T.stepPurpose("bash", { description: `${"测".repeat(80)}${emoji.repeat(81)}` });
+  assert.equal(Array.from(mixedEmoji).length, 160, "a mixed description is capped by code points");
+  assert.equal(mixedEmoji, `${"测".repeat(80)}${emoji.repeat(79)}…`, "the mixed cap keeps whole characters plus the ellipsis");
+  assert.equal(T.stepPurpose("bash", {}), "", "a missing description yields no purpose");
+  assert.equal(T.stepPurpose("bash", { description: 42 }), "", "a numeric description yields no purpose");
+  assert.equal(T.stepPurpose("bash", { description: null }), "", "a null description yields no purpose");
+  assert.equal(T.stepPurpose("bash", null), "", "no parsed args yields no purpose");
+  assert.equal(T.stepPurpose("bash", undefined), "", "undefined args yields no purpose");
+
+  /* C. foldEvent stores the purpose beside the unchanged detail/full text */
+  const ev = (type, data, seq, time) => ({ type, data, seq, time });
+  const purposeFolder = T.createFolder();
+  purposeFolder.sessionId = "s-purpose";
+  const W = "/w";
+  T.foldEvent(purposeFolder, ev("turn/start", { turn: 1 }, 1, 100), W);
+  T.foldEvent(purposeFolder, ev("tool/call", { callId: "b1", name: "bash", arguments: JSON.stringify({ command: "npm test", description: "跑离线测试" }) }, 2, 101), W);
+  T.foldEvent(purposeFolder, ev("tool/call", { callId: "b2", name: "bash", arguments: JSON.stringify({ command: "ls -la" }) }, 3, 102), W);
+  const purposeState = T.buildState(purposeFolder, { hasMore: false, entries: [] }, 0, "latest");
+  const stepByCall = new Map(purposeState.steps.map((step) => [step.callId, step]));
+  const described = stepByCall.get("b1");
+  assert.ok(described, "the described call folds into the step window");
+  assert.equal(described.purpose, "跑离线测试", "the folded step carries the call's purpose");
+  assert.equal(described.detail, "npm test", "detail still shows the command");
+  assert.equal(described.full, "npm test", "full still shows the command");
+  assert.equal(described.done, false, "the call is still running until its result");
+  const undescribed = stepByCall.get("b2");
+  assert.ok(undescribed, "the undescribed call folds too");
+  assert.equal(undescribed.purpose, "", "a call without a description folds an empty purpose");
+  assert.equal(undescribed.detail, "ls -la", "the undescribed call keeps its detail");
+  assert.equal(undescribed.full, "ls -la", "the undescribed call keeps its full text");
+}
+
+/* ---- 25. 有子代理时的进展展示：统一展开图标 / 行摘要取 description /
+       catalog 记录 name / 子代理行与父步骤运行态 / 控制工具 outcome ---------- */
+{
+  const flatSrc = clientSource.replace(/\n/g, "");
+
+  /* A1. stepDetail 先取工具自带的行摘要（description），prompt 只在没有时回退 */
+  assert.equal(T.stepDetail("subagent", { description: "评审任务", name: "ov-x", prompt: "请对 ..." }), "评审任务", "subagent 行摘要取 description");
+  assert.equal(T.stepDetail("spawn_teammate", { name: "verifier", description: "验证者", prompt: "p" }), "验证者", "spawn_teammate 行摘要取 description");
+  assert.equal(T.stepDetail("team_task_create", { subject: "任务标题", description: "细节" }), "任务标题", "团队任务仍以 subject 作行摘要");
+  assert.equal(T.stepDetail("bash", { command: "npm test", description: "跑离线测试" }), "npm test", "bash 仍以命令作行摘要");
+  assert.equal(T.stepDetail("subagent", { prompt: "请对 ..." }), "请对 ...", "没有 description 时回退 prompt");
+  assert.equal(T.stepDetail("subagent", { description: "   " }), "", "空白 description 不算行摘要");
+  assert.equal(T.stepDetail("subagent", { description: "评审\n任务" }), "评审 任务", "行摘要折叠成一行");
+  const longLabel = "评测".repeat(40);
+  assert.equal(T.stepDetail("subagent", { description: longLabel }), `${longLabel.slice(0, 61)}…`, "行摘要仍截断到 64 字符");
+  /* stepFull 的顺序不变：prompt 才是完整指令 */
+  assert.equal(T.stepFull("subagent", { description: "评审任务", prompt: "请对 ..." }), "请对 ...", "stepFull 仍优先 prompt");
+  assert.equal(T.stepFull("subagent", { description: "评审任务" }), "评审任务", "stepFull 在无 prompt 时回退 description");
+  assert.equal(T.stepFull("team_task_create", { subject: "任务标题", description: "细节" }), "任务标题", "stepFull 仍先取 subject");
+  assert.equal(T.stepFull("subagent", { prompt: "x".repeat(4200) }).length, 4000, "stepFull 仍硬截断到 4000");
+
+  /* A1b. 代理 / 团队任务 / 后台作业工具：没有文案参数时用 agent / task_id / job_id 作行摘要 */
+  assert.equal(T.stepDetail("send_message", { agent: "ov-ux-review", message: "..." }), "ov-ux-review", "send_message 行摘要取 agent");
+  assert.equal(T.stepDetail("interrupt_agent", { agent: "ov-ux-review" }), "ov-ux-review", "interrupt_agent 行摘要取 agent");
+  assert.equal(T.stepDetail("team_task_get", { task_id: "task-1" }), "task-1", "team_task_get 行摘要取 task_id");
+  assert.equal(T.stepDetail("team_task_update", { task_id: "task-1", action: "complete" }), "task-1", "team_task_update 行摘要取 task_id");
+  assert.equal(T.stepDetail("job_output", { job_id: "job-1" }), "job-1", "job_output 行摘要取 job_id");
+  assert.equal(T.stepDetail("job_kill", { job_id: "job-1", reason: "stop" }), "job-1", "job_kill 行摘要取 job_id");
+  /* 优先级不变：subject > description > prompt > agent > task_id > job_id */
+  assert.equal(T.stepDetail("team_task_update", { subject: "标题", task_id: "task-1" }), "标题", "subject 仍压过 task_id");
+  assert.equal(T.stepDetail("subagent", { description: "描述", agent: "a" }), "描述", "description 仍压过 agent");
+  assert.equal(T.stepDetail("subagent", { prompt: "提示", agent: "a" }), "提示", "prompt 仍压过 agent");
+  assert.equal(T.stepDetail("send_message", { agent: "a", task_id: "t" }), "a", "agent 排在 task_id 之前");
+  assert.equal(T.stepDetail("team_task_get", { task_id: "t", job_id: "j" }), "t", "task_id 排在 job_id 之前");
+  assert.equal(T.stepDetail("bash", { command: "npm test", task_id: "t" }), "npm test", "command 仍最优先");
+  assert.equal(T.stepDetail("job_output", { job_id: "   " }), "", "空白 job_id 不算行摘要");
+  assert.equal(T.stepDetail("send_message", { agent: "a", message: "请把结果发给我" }).includes("请把结果发给我"), false, "message 不参与行摘要");
+  /* stepFull 同样接受这三个键，但 prompt 依旧优先 */
+  assert.equal(T.stepFull("send_message", { agent: "a", message: "m" }), "a", "stepFull 在没有 prompt 时回退 agent");
+  assert.equal(T.stepFull("team_task_get", { task_id: "t", job_id: "j" }), "t", "stepFull 的 task_id 也排在 job_id 之前");
+  assert.equal(T.stepFull("job_kill", { job_id: "j", reason: "stop" }), "j", "stepFull 回退 job_id");
+
+  /* A2. purpose：子代理用 description，团队任务用 subject，纯状态更新没有作用句 */
+  assert.equal(T.stepPurpose("subagent", { description: "评审任务", prompt: "请对 ..." }), "评审任务", "purpose 取 description");
+  assert.equal(T.stepPurpose("spawn_teammate", { name: "verifier", description: "验证者", prompt: "p" }), "验证者", "purpose 取 description 而非 name");
+  assert.equal(T.stepPurpose("team_task_create", { subject: "任务标题", description: "细节\n第二行" }), "任务标题", "团队任务创建以 subject 为作用");
+  assert.equal(T.stepPurpose("team_task_update", { subject: "改标题", description: "细节" }), "改标题", "团队任务更新以 subject 为作用");
+  assert.equal(T.stepPurpose("team_task_update", { action: "complete" }), "", "只带 action 的状态更新没有作用句");
+
+  /* A3. 折叠链路里也取到同一份摘要（行摘要 / 全文 / 作用句 / 对齐键） */
+  const W = "/w";
+  const ev = (type, data, seq, time) => ({ type, data, seq, time });
+  const callFolder = T.createFolder();
+  callFolder.sessionId = "s-call-labels";
+  T.foldEvent(callFolder, ev("turn/start", { turn: 1 }, 1, 100), W);
+  T.foldEvent(
+    callFolder,
+    ev("tool/call", { callId: "sa1", name: "subagent", arguments: JSON.stringify({ description: "评审任务", name: "ov-x", prompt: "请对 ..." }) }, 2, 101),
+    W
+  );
+  T.foldEvent(
+    callFolder,
+    ev("tool/call", { callId: "sp1", name: "spawn_teammate", arguments: JSON.stringify({ name: "verifier", description: "验证者", prompt: "p" }) }, 3, 102),
+    W
+  );
+  T.foldEvent(
+    callFolder,
+    ev("tool/call", { callId: "tt1", name: "team_task_create", arguments: JSON.stringify({ subject: "任务标题", description: "细节" }) }, 4, 103),
+    W
+  );
+  const callState = T.buildState(callFolder, { hasMore: false, entries: [] }, 0, "all");
+  const callStep = (callId) => callState.steps.find((step) => step.callId === callId);
+  const saStep = callStep("sa1");
+  assert.ok(saStep, "subagent 调用折叠成步骤");
+  assert.equal(saStep.detail, "评审任务", "折叠后的行摘要取 description");
+  assert.equal(saStep.full, "请对 ...", "折叠后的全文取 prompt");
+  assert.equal(saStep.purpose, "评审任务", "折叠后的作用句取 description");
+  assert.equal(saStep.teamKey, "评审任务", "子代理步骤按 description 对齐 catalog");
+  const spStep = callStep("sp1");
+  assert.ok(spStep, "spawn_teammate 调用折叠成步骤");
+  assert.equal(spStep.detail, "验证者", "spawn_teammate 行摘要取 description");
+  assert.equal(spStep.full, "p", "spawn_teammate 全文取 prompt");
+  assert.equal(spStep.teamKey, "verifier", "队友步骤仍按 name 对齐成员");
+  const ttStep = callStep("tt1");
+  assert.ok(ttStep, "team_task_create 调用折叠成步骤");
+  assert.equal(ttStep.detail, "任务标题", "团队任务行摘要取 subject");
+  assert.equal(ttStep.purpose, "任务标题", "团队任务作用句取 subject");
+  assert.equal(ttStep.teamKey, "任务标题", "团队任务按 subject 对齐任务行");
+
+  /* B. subagent/catalog 现在记录 agent name；缺省或非字符串记空串 */
+  const catFolder = T.createFolder();
+  catFolder.sessionId = "s-catalog-name";
+  T.foldEvent(catFolder, ev("turn/start", { turn: 1 }, 1, 100), W);
+  T.foldEvent(catFolder, ev("subagent/catalog", { childId: "c1", label: "评审弹层", name: "ov-ux-review", mode: "standard" }, 2, 101), W);
+  T.foldEvent(catFolder, ev("subagent/catalog", { childId: "c2", label: "第二路" }, 3, 102), W);
+  T.foldEvent(catFolder, ev("subagent/catalog", { childId: "c3", label: "坏名字", name: 42 }, 4, 103), W);
+  const catState = T.buildState(catFolder, { hasMore: false, entries: [] }, 0, "all");
+  const catOf = (id) => catState.team.subagents.find((sub) => sub.childId === id);
+  assert.equal(catState.team.subagents.length, 3, "三条 catalog 都折叠进团队子代理列表");
+  assert.ok(catOf("c1"), "带 name 的 catalog 存在");
+  assert.equal(catOf("c1").name, "ov-ux-review", "catalog 记录 agent name");
+  assert.equal(catOf("c1").label, "评审弹层", "catalog 仍记录 label");
+  assert.equal(catOf("c2").name, "", "没有 name 的 catalog 记空串");
+  assert.equal(catOf("c3").name, "", "非字符串 name 记空串");
+  assert.equal(catOf("c2").label, "第二路", "没有 name 时 label 不变");
+  const catTurn = T.buildState(catFolder, { hasMore: false, entries: [] }, 0, "turn:1");
+  assert.equal(catTurn.team.subagents.find((sub) => sub.childId === "c1").name, "ov-ux-review", "单轮视图同样带 name");
+
+  /* ------------------------------------------------------------------ */
+  /* C. ProgressSection 渲染：沿用第 17 节的 hook 夹具（按组件类型存槽位） */
+  /* ------------------------------------------------------------------ */
+  const slotsByType = new Map();
+  /* refs persist across a re-render (keep:true) so paths like seenSteps can be
+     observed; keep:false models a fresh mount and clears both stores */
+  const refsByType = new Map();
+  const cursors = new Map();
+  let currentType = null;
+  const nextHookIndex = (type) => {
+    const index = cursors.get(type) ?? 0;
+    cursors.set(type, index + 1);
+    return index;
+  };
+  const renderReact = {
+    createElement: (type, props, ...children) => ({ type, props: props === undefined || props === null ? {} : props, children }),
+    Component: class {},
+    useMemo: (factory) => factory(),
+    useEffect: () => {},
+    useLayoutEffect: () => {},
+    useState: (init) => {
+      const type = currentType;
+      if (!slotsByType.has(type)) slotsByType.set(type, []);
+      const slots = slotsByType.get(type);
+      const index = nextHookIndex(type);
+      if (!(index in slots)) slots[index] = typeof init === "function" ? init() : init;
+      return [slots[index], (value) => {
+        slots[index] = typeof value === "function" ? value(slots[index]) : value;
+      }];
+    },
+    useRef: (init) => {
+      const type = currentType;
+      if (!refsByType.has(type)) refsByType.set(type, []);
+      const refs = refsByType.get(type);
+      const index = nextHookIndex(type);
+      if (!(index in refs)) refs[index] = { current: init === undefined ? null : init };
+      return refs[index];
+    },
+    useCallback: (fn) => fn,
+    useId: () => "stub-id",
+    useSyncExternalStore: (subscribe, read) => read(),
+  };
+  const instance = captured.factory((specifier) => {
+    if (specifier === "react") return renderReact;
+    if (specifier === "react/jsx-runtime") return jsxStub;
+    if (specifier === "react-dom") return ReactDomStub;
+    throw new Error(`unexpected require: ${specifier}`);
+  });
+  const P = instance._test;
+  globalThis.window.localStorage = localStorageStub;
+  const pt = (key, params) => {
+    const template = typeof P.zh[key] === "string" ? P.zh[key] : key;
+    if (!params) return template;
+    return template.replace(/\{(\w+)\}/g, (match, name) => (name in params ? String(params[name]) : match));
+  };
+  const nodes = [];
+  const visit = (node) => {
+    if (node === null || node === undefined || node === false || node === true) return "";
+    if (typeof node === "string" || typeof node === "number") return String(node);
+    if (Array.isArray(node)) return node.map((child) => visit(child)).join("");
+    if (typeof node !== "object") return "";
+    if (typeof node.type === "function") {
+      currentType = node.type;
+      cursors.set(node.type, 0);
+      const props = { ...node.props };
+      if (node.children.length === 1) props.children = node.children[0];
+      else if (node.children.length > 1) props.children = node.children;
+      return visit(node.type(props));
+    }
+    nodes.push(node);
+    return node.children.map((child) => visit(child)).join("");
+  };
+  const rawText = (node) => {
+    if (typeof node === "string" || typeof node === "number") return String(node);
+    if (Array.isArray(node)) return node.map(rawText).join("");
+    if (node && typeof node === "object") return rawText(node.children);
+    return "";
+  };
+  const classesOf = (node) => (typeof node.props?.className === "string" ? node.props.className.split(/\s+/) : []);
+  const ofClass = (name) => nodes.filter((node) => node.props && node.props.className === name);
+  const hasClass = (name) => nodes.filter((node) => classesOf(node).indexOf(name) !== -1);
+  const now = Date.now();
+  const summaryOf = (over) => ({
+    todos: null,
+    todosTime: 0,
+    goal: null,
+    artifacts: [],
+    references: [],
+    steps: [],
+    stepsAll: [],
+    team: { members: [], tasks: [], subagents: [] },
+    stats: { durationMs: 0, toolCalls: 0, commands: 0, errors: 0, files: 0 },
+    turnStart: now - 5000,
+    turnEnd: now,
+    milestones: [],
+    todoHistory: [],
+    changeTurns: [],
+    hasMore: false,
+    localeRev: 0,
+    turns: [1],
+    latestTurn: 1,
+    scope: "latest",
+    scopeTurns: 1,
+    turnDetail: null,
+    conclusion: null,
+    ...over,
+  });
+  const renderProgress = (summary, options) => {
+    const keep = options !== undefined && options.keep === true;
+    if (!keep) for (const slots of slotsByType.values()) slots.length = 0;
+    if (!keep) for (const refs of refsByType.values()) refs.length = 0;
+    cursors.clear();
+    nodes.length = 0;
+    visit({
+      type: P.ProgressSection,
+      props: {
+        summary,
+        goal: null,
+        t: pt,
+        waiting: options !== undefined && options.waiting === true,
+        running: options !== undefined && options.running === true,
+        cfg: {},
+        asOf: options !== undefined && options.asOf !== undefined ? options.asOf : null,
+        introSeq: 0,
+      },
+      children: [],
+    });
+    return nodes;
+  };
+  const stepRows = () => ofClass("dsov-step");
+  const stepRowOf = (name) => stepRows().find((row) => row.children.some((child) => child && child.props && child.props.className === "dsov-stepName" && rawText(child) === name));
+  const swapOf = (row) => row.children[0];
+  const openStep = (row) => swapOf(row).props.onClick({ stopPropagation() {} });
+  /* 聚合行（dsov-step dsov-stepGroup）不匹配 ofClass("dsov-step")，另走 hasClass */
+  const groupRows = () => hasClass("dsov-stepGroup");
+  const childOfClass = (row, name) => row.children.find((child) => child && child.props && child.props.className === name);
+  const groupNameOf = (row) => rawText(childOfClass(row, "dsov-stepName"));
+  const groupDetailOf = (row) => rawText(childOfClass(row, "dsov-stepDetail"));
+  const groupIconStatus = (row) => {
+    const swap = swapOf(row);
+    assert.equal(swap.props.className, "dsov-stepIconSwap", "聚合行行首是统一图标槽");
+    const icon = swap.children[0];
+    assert.equal(icon.props.className, "dsov-todoIcon", "聚合行图标槽内是状态图标");
+    return icon.props["data-status"];
+  };
+  const groupMembersOf = () => {
+    const body = hasClass("dsov-stepGroupBody")[0];
+    if (body === undefined) return [];
+    const rows = body.children[0];
+    return Array.isArray(rows) ? rows : [rows];
+  };
+  /* 成员行可能可展开（行首是图标槽）也可能不可展开（行首直接是状态图标） */
+  const rowIconStatus = (row) => {
+    const first = row.children[0];
+    const host = first.props.className === "dsov-stepIconSwap" ? first.children[0] : first;
+    assert.equal(host.props.className, "dsov-todoIcon", "成员行首的状态图标是 dsov-todoIcon");
+    return host.props["data-status"];
+  };
+
+  /* ------------------------------------------------------------------ */
+  /* D. 步骤行 / 成员行：统一用图标替换 chevron                          */
+  /* ------------------------------------------------------------------ */
+  const memberAttachedSummary = summaryOf({
+    steps: [
+      { callId: "spawn-1", name: "spawn_teammate", seq: 1, detail: "分析", full: "分析平台层", purpose: "", teamKey: "analyst", time: now - 4000, done: true, error: false },
+      { callId: "task-1", name: "team_task_create", seq: 2, detail: "底稿", full: "底稿", purpose: "", teamKey: "平台底稿", time: now - 3000, done: true, error: false },
+    ],
+    stepsAll: [
+      { callId: "spawn-1", name: "spawn_teammate", seq: 1, detail: "分析", full: "分析平台层", purpose: "", teamKey: "analyst", time: now - 4000, done: true, error: false },
+      { callId: "task-1", name: "team_task_create", seq: 2, detail: "底稿", full: "底稿", purpose: "", teamKey: "平台底稿", time: now - 3000, done: true, error: false },
+    ],
+    team: {
+      members: [{ id: "m1", name: "analyst", description: "平台分析", phase: "active", time: now - 3900 }],
+      tasks: [{ id: "t1", subject: "平台底稿", status: "in_progress", ownerId: undefined, time: now - 2900 }],
+      subagents: [],
+    },
+  });
+  renderProgress(memberAttachedSummary);
+  assert.equal(ofClass("dsov-step").length, 2, "带成员的步骤行与带任务的步骤行都渲染");
+  assert.equal(hasClass("dsov-stepIconSwap").length, 2, "带成员/任务的步骤同样用图标替换作为展开入口");
+  assert.equal(hasClass("dsov-stepSwapChevron").length, 2, "每个展开入口里都只有一枚替换 chevron");
+  assert.equal(hasClass("dsov-stepChevron").length, 0, "不再有独立的步骤 chevron");
+  /* 板块头自己的折叠 chevron 仍在，但步骤行里不再有独立 chevron */
+  const sectionToggles = ofClass("dsov-sectionToggle");
+  assert.equal(sectionToggles.length, 1, "进展板块头仍带自己的折叠按钮");
+  assert.equal(sectionToggles[0].children[0].props.className, "dsov-chevron", "板块折叠按钮里是唯一的独立 chevron");
+  assert.equal(ofClass("dsov-chevron").length, 1, "步骤行不再贡献独立 chevron");
+  assert.equal(
+    stepRows().filter((row) => row.children.some((child) => child && child.props && child.props.className === "dsov-chevron")).length,
+    0,
+    "步骤行首不再渲染独立 chevron"
+  );
+  assert.ok(!clientSource.includes("dsov-stepChevron"), "旧的独立步骤 chevron 样式已删除");
+  assert.ok(!clientSource.includes("persistentChevron"), "子代理特例的常驻 chevron 已删除");
+  assert.ok(flatSrc.includes(".dsov-stepIconSwap{"), "图标替换入口有样式");
+  assert.ok(flatSrc.includes(".dsov-stepIconSwap[data-open=true] .dsov-stepSwapChevron{opacity:1}"), "展开时替换 chevron 保持可见");
+  const spawnRow = stepRowOf("spawn_teammate");
+  assert.ok(spawnRow, "spawn_teammate 行存在");
+  const spawnSwap = swapOf(spawnRow);
+  assert.equal(spawnSwap.props.className, "dsov-stepIconSwap", "spawn_teammate 行首是统一图标槽");
+  assert.equal(spawnSwap.children.length, 2, "图标槽里是状态图标 + 替换 chevron");
+  assert.equal(spawnSwap.children[0].props.className, "dsov-todoIcon", "状态图标仍在槽内");
+  assert.equal(spawnSwap.children[1].props.className, "dsov-chevron dsov-stepSwapChevron", "替换 chevron 在槽内");
+  assert.equal(spawnSwap.props["data-open"], "true", "进行中的成员让步骤默认展开");
+  assert.equal(hasClass("dsov-member").length, 1, "进行中的成员默认就挂在创建步骤下");
+  openStep(spawnRow);
+  renderProgress(memberAttachedSummary, { keep: true });
+  assert.equal(hasClass("dsov-member").length, 0, "点击图标入口可以折叠成员行");
+  assert.equal(swapOf(stepRowOf("spawn_teammate")).props["data-open"], "false", "折叠后图标槽标记为关闭");
+  openStep(stepRowOf("spawn_teammate"));
+  renderProgress(memberAttachedSummary, { keep: true });
+  const attachedMemberRows = hasClass("dsov-member");
+  assert.equal(attachedMemberRows.length, 1, "再次展开后成员挂在创建它的步骤下");
+  assert.equal(attachedMemberRows[0].props["data-expandable"], "false", "步骤下的成员行保持不可展开");
+  assert.equal(attachedMemberRows[0].children[0].props.className, "dsov-todoIcon dsov-agentIcon", "不可展开的成员行直接用图标开头");
+  assert.equal(hasClass("dsov-stepIconSwap").length, 2, "展开步骤后图标入口数量不变");
+  assert.equal(hasClass("dsov-stepChevron").length, 0, "展开后仍没有独立步骤 chevron");
+
+  /* 扁平成员行：可展开时复用 todo 行的 hover 替换（图标槽包裹图标 + chevron） */
+  const memberSummary = summaryOf({
+    team: {
+      members: [
+        { id: "m1", name: "analyst", description: "平台分析", phase: "active", time: now - 3000 },
+        { id: "m2", name: "observer", description: "旁观", phase: "inactive", time: now - 2500 },
+      ],
+      tasks: [{ id: "t1", subject: "平台底稿", status: "in_progress", ownerId: "m1", time: now - 2000 }],
+      subagents: [],
+    },
+  });
+  renderProgress(memberSummary);
+  const flatMemberRows = hasClass("dsov-member");
+  assert.equal(flatMemberRows.length, 2, "两条成员行都渲染");
+  const expandableMember = flatMemberRows[0];
+  assert.equal(expandableMember.props["data-expandable"], "true", "有任务的成员可展开");
+  const memberSlot = expandableMember.children[0];
+  assert.equal(memberSlot.props.className, "dsov-todoIconSlot", "可展开成员用图标槽开头");
+  assert.equal(memberSlot.children[0].props.className, "dsov-todoIcon dsov-agentIcon", "槽内是成员图标");
+  assert.equal(memberSlot.children[1].props.className, "dsov-chevron dsov-todoChevron", "槽内是复用的 todo chevron");
+  assert.equal(memberSlot.children[1].props["data-open"], "true", "默认展开时 chevron 标记为打开");
+  assert.equal(
+    flatMemberRows.filter((row) => row.children.some((child) => child && child.props && child.props.className === "dsov-chevron")).length,
+    0,
+    "成员行不在图标前渲染独立 chevron"
+  );
+  assert.equal(hasClass("dsov-task").length, 1, "默认展开时任务行跟在成员下面");
+  const plainMember = flatMemberRows[1];
+  assert.equal(plainMember.props["data-expandable"], "false", "没有任务的成员不可展开");
+  assert.equal(plainMember.children[0].props.className, "dsov-todoIcon dsov-agentIcon", "不可展开成员直接渲染图标");
+  assert.ok(flatSrc.includes(".dsov-todoIconSlot{"), "图标槽样式存在");
+  assert.ok(flatSrc.includes(".dsov-todoChevron{position:absolute"), "复用的 chevron 定位在图标上");
+  assert.ok(flatSrc.includes(".dsov-todo[data-expandable=true]:hover .dsov-todoChevron"), "成员行复用 todo 的 hover 替换规则");
+
+  /* 成员行上的 chevron 仍自己负责展开/收起（hover 时它替换图标） */
+  memberSlot.children[1].props.onClick({ stopPropagation() {} });
+  renderProgress(memberSummary, { keep: true });
+  const collapsedMember = hasClass("dsov-member")[0];
+  assert.equal(collapsedMember.props["data-open"], "false", "点击成员 chevron 收起成员");
+  assert.equal(collapsedMember.children[0].children[1].props["data-open"], "false", "槽内 chevron 记录收起状态");
+  assert.equal(hasClass("dsov-task").length, 0, "收起后成员的任务行隐藏");
+  collapsedMember.props.onClick();
+  renderProgress(memberSummary, { keep: true });
+  assert.equal(hasClass("dsov-member")[0].props["data-open"], "true", "点击成员行重新展开");
+  assert.equal(hasClass("dsov-task").length, 1, "重新展开后任务行回来");
+
+  /* ------------------------------------------------------------------ */
+  /* E. 子代理行：name / label、父步骤图标的运行态、导航、时间窗            */
+  /* ------------------------------------------------------------------ */
+  /* E0. 源码级防回归：子代理运行态收敛到父步骤的状态图标，chip 键与样式都已删除 */
+  assert.equal(clientSource.includes("progress.subagentRunning"), false, "「子代理运行中」的 chip 文案键已从字典与代码里删除");
+  assert.equal(flatSrc.includes(".dsov-stepChip[data-tone=brand]"), false, "品牌色步骤 chip 样式已删除");
+  assert.ok(
+    clientSource.includes("const subagentActive = linkedSubagent !== undefined && liveSubagentRunning(linkedSubagent.childId);"),
+    "父步骤行从子代理的实时运行态推导自己是否仍在进行"
+  );
+  assert.ok(
+    clientSource.includes("const rowRunning = stepRunning || (subagentActive && failed !== true);"),
+    "父步骤行运行态 = 步骤未完成 或 子代理仍在运行（失败除外）"
+  );
+  assert.ok(clientSource.includes('"data-status": rowRunning ? "in_progress" : "completed"'), "父步骤状态图标的 data-status 按 rowRunning 切换");
+  assert.ok(clientSource.includes('h(TodoStatusIcon, { status: rowRunning ? "in_progress" : "completed" })'), "TodoStatusIcon 同样按 rowRunning 取状态");
+  assert.ok(
+    clientSource.includes('running && nested !== true ? h("span", { className: "dsov-badge", "data-tone": "brand" }'),
+    "只有扁平行与待办下的子代理行保留品牌色运行徽标"
+  );
+
+  const opened = [];
+  const activated = [];
+  const runtimeWith = (rows, over) => ({
+    t: pt,
+    ctx: {
+      uiWorkspace: { openSession: (id) => opened.push(id) },
+      sessions: {
+        list: rows === null ? null : { subscribe: () => () => {}, getSnapshot: () => ({ byId: rows }) },
+        binding: (id) => ({ sessionId: id }),
+      },
+      uiConversation: { binding: (id) => ({ activate: (view) => activated.push(`${id}:${view}`) }) },
+      ...(over === undefined ? {} : over),
+    },
+  });
+  const subRecord = { childId: "child-a", label: "评审弹层与步骤摘要体验", name: "ov-ux-review", mode: "standard", seq: 3, time: now - 2500 };
+  const subStep = { callId: "sub-1", name: "subagent", seq: 1, detail: "评审任务", full: "请对 ...", purpose: "评审任务", teamKey: "评审弹层与步骤摘要体验", time: now - 3500, done: true, error: false };
+  const waitStep = { callId: "wait-1", name: "wait_agent", seq: 2, detail: "", full: "", result: '{"timedOut":false}', time: now - 3000, endTime: now - 2500, done: true, error: false };
+  const subStepsSummary = summaryOf({
+    steps: [subStep, waitStep],
+    stepsAll: [subStep, waitStep],
+    team: { members: [], tasks: [], subagents: [subRecord] },
+  });
+
+  /* 父步骤行唯一能表达「子代理还在跑」的地方是状态图标，因此按图标取状态读 */
+  const brandChips = () => hasClass("dsov-stepChip").filter((node) => node.props["data-tone"] === "brand");
+  const brandBadgeOf = (row) =>
+    row.children.find((child) => child && child.props && child.props.className === "dsov-badge" && child.props["data-tone"] === "brand");
+  const stepIconStatus = (row) => {
+    const swap = swapOf(row);
+    assert.equal(swap.props.className, "dsov-stepIconSwap", "步骤行首是统一图标槽");
+    const icon = swap.children[0];
+    assert.equal(icon.props.className, "dsov-todoIcon", "图标槽内是状态图标");
+    assert.equal(String(icon.children[0].props.status), icon.props["data-status"], "TodoStatusIcon 与 data-status 描述同一状态");
+    return icon.props["data-status"];
+  };
+
+  /* 运行中：运行态落在父步骤图标上，不再有 chip */
+  P.__setRuntime(runtimeWith({ "child-a": { id: "child-a", running: true } }));
+  renderProgress(subStepsSummary);
+  assert.equal(hasClass("dsov-subagent").length, 0, "折叠的步骤不显示子代理行");
+  const subStepRow = stepRowOf("subagent");
+  assert.ok(subStepRow, "subagent 步骤行存在");
+  assert.equal(swapOf(subStepRow).props.className, "dsov-stepIconSwap", "带子代理的步骤行首是统一图标槽");
+  assert.equal(hasClass("dsov-stepChevron").length, 0, "带子代理的步骤也没有独立 chevron");
+  assert.equal(brandChips().length, 0, "父步骤行不再渲染品牌色「子代理运行中」chip");
+  assert.equal(stepIconStatus(subStepRow), "in_progress", "子代理仍在运行时父步骤的状态图标显示进行中");
+  assert.equal(stepIconStatus(stepRowOf("wait_agent")), "completed", "只有创建子代理的步骤承担运行态");
+
+  openStep(subStepRow);
+  renderProgress(subStepsSummary, { keep: true });
+  const nestedSubRows = hasClass("dsov-subagent");
+  assert.equal(nestedSubRows.length, 1, "展开步骤后出现子代理行");
+  assert.equal(rawText(hasClass("dsov-memberName")[0]), "ov-ux-review", "嵌套在创建步骤下时主文本显示 agent name");
+  assert.equal(nestedSubRows[0].props["data-depth"], "1", "附着在步骤下的子代理行缩进一级");
+  assert.ok(!rawText(nestedSubRows[0]).includes("评审弹层与步骤摘要体验"), "嵌套行主文本不再重复任务 label");
+  assert.ok(String(nestedSubRows[0].props.title).includes("评审弹层与步骤摘要体验"), "标题里仍保留任务 label");
+  assert.ok(String(nestedSubRows[0].props.title).includes(pt("role.switchTitle")), "标题说明可以切到子代理概览");
+  assert.equal(nestedSubRows[0].props["data-running"], "true", "运行中的子代理行仍标记 data-running");
+  assert.equal(brandBadgeOf(nestedSubRows[0]), undefined, "嵌套在创建步骤下时不再额外渲染品牌色运行徽标");
+  assert.equal(hasClass("dsov-stepIconSwap").length, 2, "展开后父步骤仍是统一图标入口");
+  assert.equal(hasClass("dsov-stepChevron").length, 0, "展开后没有独立步骤 chevron");
+  assert.equal(stepIconStatus(stepRowOf("subagent")), "in_progress", "展开后父步骤图标仍是进行中");
+
+  opened.length = 0;
+  activated.length = 0;
+  nestedSubRows[0].props.onClick();
+  assert.deepEqual(opened, ["child-a"], "点击子代理行打开该子会话");
+  assert.deepEqual(activated, ["child-a:overview"], "子会话落在概览视图");
+
+  /* 不运行时：父步骤回到绿勾，没有 chip、没有徽标 */
+  P.__setRuntime(runtimeWith({ "child-a": { id: "child-a", running: false } }));
+  renderProgress(subStepsSummary);
+  const idleStepRow = stepRowOf("subagent");
+  assert.ok(idleStepRow, "子代理不在运行时 subagent 步骤行仍在");
+  assert.equal(brandChips().length, 0, "子代理不在运行时父步骤没有 chip");
+  assert.equal(stepIconStatus(idleStepRow), "completed", "子代理不在运行时父步骤图标回到已完成");
+  openStep(idleStepRow);
+  renderProgress(subStepsSummary, { keep: true });
+  const idleSubRows = hasClass("dsov-subagent");
+  assert.equal(idleSubRows.length, 1, "不运行时展开仍显示子代理行");
+  assert.equal(idleSubRows[0].props["data-running"], undefined, "不运行时没有 data-running");
+  assert.equal(brandBadgeOf(idleSubRows[0]), undefined, "不运行时没有运行徽标");
+  assert.equal(stepIconStatus(stepRowOf("subagent")), "completed", "展开后父步骤图标仍是已完成");
+
+  /* 时间线冲刷 / 旧轮：运行态一律不显示 */
+  P.__setRuntime(runtimeWith({ "child-a": { id: "child-a", running: true } }));
+  renderProgress(subStepsSummary, { asOf: now - 1000 });
+  assert.equal(brandChips().length, 0, "时间线冲刷时不显示运行 chip");
+  const scrubbedSubRow = stepRowOf("subagent");
+  assert.ok(scrubbedSubRow, "冲刷视图仍显示 subagent 步骤");
+  assert.equal(stepIconStatus(scrubbedSubRow), "completed", "冲刷时父步骤图标不能显示运行态");
+  openStep(scrubbedSubRow);
+  renderProgress(subStepsSummary, { keep: true, asOf: now - 1000 });
+  assert.equal(hasClass("dsov-subagent")[0].props["data-running"], undefined, "冲刷时不显示子代理运行态");
+  assert.equal(brandBadgeOf(hasClass("dsov-subagent")[0]), undefined, "冲刷时嵌套行没有品牌色徽标");
+  assert.equal(stepIconStatus(stepRowOf("subagent")), "completed", "冲刷时展开后父步骤图标仍是已完成");
+
+  const oldTurnSummary = summaryOf({ ...subStepsSummary, scope: "turn:1", latestTurn: 2, turns: [1, 2] });
+  renderProgress(oldTurnSummary);
+  assert.equal(brandChips().length, 0, "看旧轮时不显示运行 chip");
+  assert.equal(stepIconStatus(stepRowOf("subagent")), "completed", "看旧轮时父步骤图标不能显示运行态");
+  openStep(stepRowOf("subagent"));
+  renderProgress(oldTurnSummary, { keep: true });
+  assert.equal(hasClass("dsov-subagent")[0].props["data-running"], undefined, "看旧轮时不显示子代理运行态");
+  assert.equal(brandBadgeOf(hasClass("dsov-subagent")[0]), undefined, "看旧轮时嵌套行没有品牌色徽标");
+  assert.equal(stepIconStatus(stepRowOf("subagent")), "completed", "看旧轮时展开后父步骤图标仍是已完成");
+
+  /* 会话名册必须同时提供 subscribe + getSnapshot，否则不采信 */
+  P.__setRuntime({ t: pt, ctx: { sessions: { list: { getSnapshot: () => ({ byId: { "child-a": { id: "child-a", running: true } } }) } } } });
+  renderProgress(subStepsSummary);
+  assert.equal(brandChips().length, 0, "只有 getSnapshot 的名册不算实时源");
+  assert.equal(stepIconStatus(stepRowOf("subagent")), "completed", "名册缺 subscribe 时父步骤图标不能显示运行态");
+  openStep(stepRowOf("subagent"));
+  renderProgress(subStepsSummary, { keep: true });
+  assert.equal(hasClass("dsov-subagent")[0].props["data-running"], undefined, "名册缺 subscribe 时嵌套行不带 data-running");
+  assert.equal(stepIconStatus(stepRowOf("subagent")), "completed", "名册缺 subscribe 时展开后图标仍是已完成");
+  P.__setRuntime(runtimeWith(null));
+  renderProgress(subStepsSummary);
+  assert.equal(brandChips().length, 0, "没有会话名册时不显示运行 chip");
+  assert.equal(stepIconStatus(stepRowOf("subagent")), "completed", "没有会话名册时父步骤图标不能显示运行态");
+  openStep(stepRowOf("subagent"));
+  renderProgress(subStepsSummary, { keep: true });
+  assert.equal(hasClass("dsov-subagent")[0].props["data-running"], undefined, "没有会话名册时嵌套行不带 data-running");
+  assert.equal(brandBadgeOf(hasClass("dsov-subagent")[0]), undefined, "没有会话名册时嵌套行没有品牌色徽标");
+
+  /* 扁平子代理行：没有父步骤行，运行态仍走品牌色徽标，name 留在 tooltip */
+  P.__setRuntime(runtimeWith({ "child-a": { id: "child-a", running: true } }));
+  renderProgress(summaryOf({ team: { members: [], tasks: [], subagents: [subRecord] } }));
+  const flatSubRows = hasClass("dsov-subagent");
+  assert.equal(flatSubRows.length, 1, "没有步骤时子代理行平铺在列表里");
+  assert.equal(rawText(hasClass("dsov-memberName")[0]), "评审弹层与步骤摘要体验", "扁平子代理行显示 label");
+  assert.ok(String(flatSubRows[0].props.title).includes("ov-ux-review"), "扁平行的 tooltip 带着 agent name");
+  assert.equal(flatSubRows[0].props["data-depth"], undefined, "扁平子代理行不缩进");
+  assert.equal(flatSubRows[0].props["data-running"], "true", "扁平行同样反映运行态");
+  const flatRunningBadge = brandBadgeOf(flatSubRows[0]);
+  assert.ok(flatRunningBadge, "扁平行没有父步骤图标可用，仍要带品牌色运行徽标");
+  assert.equal(rawText(flatRunningBadge), pt("team.phase.active"), "徽标文案是「运行中」");
+  assert.equal(rawText(flatRunningBadge), "运行中", "中文徽标文案固定");
+
+  /* 外部子代理不可导航；已知 mode 的徽标本地化；窄栏里名字可收缩 */
+  const modeRecords = [
+    { childId: "child-c", label: "本地可继续", name: "ov-c", mode: "continuable", seq: 5, time: now - 2100 },
+    { childId: "ext-1", label: "外部任务", name: "ext", mode: "external", seq: 6, time: now - 2000 },
+    { childId: "child-o", label: "一次性任务", name: "ov-o", mode: "one-shot", seq: 7, time: now - 1900 },
+    { childId: "child-u", label: "未知模式", name: "ov-u", mode: "unknown", seq: 8, time: now - 1800 },
+  ];
+  P.__setRuntime(runtimeWith({}));
+  opened.length = 0;
+  activated.length = 0;
+  renderProgress(summaryOf({ team: { members: [], tasks: [], subagents: modeRecords } }));
+  const modeRows = hasClass("dsov-subagent");
+  assert.equal(modeRows.length, 4, "四种 mode 的子代理行都渲染");
+  const quietBadgeOf = (row) => row.children.find((child) => child && child.props && child.props.className === "dsov-badge" && child.props["data-tone"] === "quiet");
+  assert.equal(rawText(quietBadgeOf(modeRows[0])), pt("subagent.mode.continuable"), "continuable 徽标取自字典");
+  assert.equal(rawText(quietBadgeOf(modeRows[0])), "可继续", "continuable 徽标是「可继续」");
+  assert.equal(rawText(quietBadgeOf(modeRows[1])), "外部", "external 徽标是「外部」");
+  assert.equal(rawText(quietBadgeOf(modeRows[2])), "一次性", "one-shot 徽标是「一次性」");
+  assert.equal(rawText(quietBadgeOf(modeRows[3])), "未知", "unknown 徽标是「未知」");
+  assert.equal(
+    modeRows.some((row) => rawText(row).includes("continuable") || rawText(row).includes("one-shot") || rawText(row).includes("external") || rawText(row).includes("unknown")),
+    false,
+    "行内不再出现内部 mode 令牌"
+  );
+
+  /* 本地子代理仍可导航；外部子代理只作为记录 */
+  assert.ok(String(modeRows[0].props.title).includes(pt("role.switchTitle")), "可导航的子代理标题提示切换");
+  modeRows[0].props.onClick();
+  assert.deepEqual(opened, ["child-c"], "continuable 子代理仍打开本地会话");
+  assert.deepEqual(activated, ["child-c:overview"], "continuable 子代理落在概览");
+  assert.equal(String(modeRows[1].props.title).includes(pt("role.switchTitle")), false, "外部子代理标题不再提示切换");
+  assert.ok(String(modeRows[1].props.title).includes("外部任务"), "外部子代理标题仍带任务 label");
+  assert.equal(typeof modeRows[1].props.onClick, "function", "外部子代理行仍有点击行为");
+  assert.doesNotThrow(() => modeRows[1].props.onClick(), "点击外部子代理不抛错");
+  assert.deepEqual(opened, ["child-c"], "点击外部子代理不会打开会话");
+  assert.deepEqual(activated, ["child-c:overview"], "点击外部子代理不激活视图");
+  assert.ok(flatSrc.includes(".dsov-subagent .dsov-memberName{flex:0 1 auto;min-width:0"), "子代理名字允许收缩");
+  assert.ok(
+    flatSrc.includes(".dsov-subagent .dsov-memberName{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"),
+    "窄栏里子代理名字省略而不挤掉徽标"
+  );
+
+  /* todo 模式：词元重叠时挂在 todo 下；运行中自动展开，停止后不自动展开 */
+  const todoItems = [
+    { status: "in_progress", content: "评审弹层与步骤摘要体验" },
+    { status: "pending", content: "整理用例清单" },
+  ];
+  const todoSummary = summaryOf({
+    todos: todoItems,
+    todosTime: now - 1000,
+    team: { members: [], tasks: [], subagents: [subRecord] },
+  });
+  /* the mode scenario above installed an empty roster: restore the running child */
+  P.__setRuntime(runtimeWith({ "child-a": { id: "child-a", running: true } }));
+  renderProgress(todoSummary);
+  const todoRows = ofClass("dsov-todo");
+  assert.equal(todoRows.length, 2, "todo 模式渲染两条待办");
+  const chainedTodo = todoRows.find((row) => row.props["data-status"] === "in_progress");
+  assert.ok(chainedTodo, "进行中的 todo 行存在");
+  assert.equal(chainedTodo.props["data-expandable"], "true", "子代理附着让 todo 行可展开");
+  assert.equal(chainedTodo.props["data-open"], "true", "子代理运行中时 todo 自动展开");
+  const todoSlot = chainedTodo.children[0];
+  assert.equal(todoSlot.props.className, "dsov-todoIconSlot", "todo 行同样用图标槽");
+  assert.equal(todoSlot.children[1].props.className, "dsov-chevron dsov-todoChevron", "todo 行的 chevron 在图标槽内");
+  const chainedSubRows = hasClass("dsov-subagent");
+  assert.equal(chainedSubRows.length, 1, "运行中的子代理挂在 todo 下");
+  assert.equal(rawText(hasClass("dsov-memberName")[0]), "评审弹层与步骤摘要体验", "todo 下的子代理行显示 label 而不是 name");
+  assert.equal(chainedSubRows[0].props["data-running"], "true", "todo 下的子代理行反映运行态");
+  const todoRunningBadge = brandBadgeOf(chainedSubRows[0]);
+  assert.ok(todoRunningBadge, "挂在 todo 下的子代理行没有步骤状态图标，保留品牌色运行徽标");
+  assert.equal(rawText(todoRunningBadge), "运行中", "todo 下的运行徽标文案同样是「运行中」");
+
+  P.__setRuntime(runtimeWith({ "child-a": { id: "child-a", running: false } }));
+  renderProgress(todoSummary);
+  const idleTodo = ofClass("dsov-todo").find((row) => row.props["data-status"] === "in_progress");
+  assert.equal(idleTodo.props["data-open"], "false", "子代理不在运行时 todo 不自动展开");
+  assert.equal(hasClass("dsov-subagent").length, 0, "未展开的 todo 不渲染子代理行");
+
+  /* ------------------------------------------------------------------ */
+  /* F. wait_agent / list_agents 行 outcome 来自 step.result             */
+  /* ------------------------------------------------------------------ */
+  const controlStep = (over) => ({
+    callId: "ctl-1",
+    name: "wait_agent",
+    seq: 1,
+    detail: "",
+    full: "",
+    result: "",
+    time: now - 3000,
+    endTime: now - 2500,
+    done: true,
+    error: false,
+    ...over,
+  });
+  const outcomeOf = (step) => {
+    renderProgress(summaryOf({ steps: [step], stepsAll: [step] }));
+    const details = ofClass("dsov-stepDetail");
+    assert.equal(details.length, 1, "控制工具行仍有 detail 列");
+    return rawText(details[0]);
+  };
+  assert.equal(outcomeOf(controlStep({ result: '{"timedOut":false}' })), "等待已结束", "wait_agent 正常结束显示等待已结束");
+  assert.equal(outcomeOf(controlStep({ result: '{"timedOut":false}' })), pt("progress.waitEnded"), "等待已结束取自字典");
+  assert.equal(outcomeOf(controlStep({ result: '{"timedOut":true}' })), "等待已超时", "wait_agent 超时显示等待已超时");
+  assert.equal(outcomeOf(controlStep({ name: "list_agents", result: "lead [running] — root agent\nov-test [inactive] — 测试" })), "2 个智能体", "多行文本按行数统计智能体");
+  assert.equal(outcomeOf(controlStep({ name: "list_agents", result: "lead [running] — root agent\nov-test [inactive] — 测试" })), pt("progress.agentCount", { n: 2 }), "智能体计数取自字典");
+  assert.equal(outcomeOf(controlStep({ name: "list_agents", result: '[{"id":"a"},{"id":"b"},{"id":"c"}]' })), "3 个智能体", "JSON 数组按长度统计");
+  assert.equal(outcomeOf(controlStep({ name: "list_agents", result: "(no subagents)" })), pt("progress.agentCount", { n: 0 }), "空名册显示 0 个智能体");
+  assert.equal(outcomeOf(controlStep({ result: "waited" })), "", "非 JSON 的 wait_agent 结果不编造 outcome");
+  assert.equal(outcomeOf(controlStep({ result: '{"timedOut":false}', resultTruncated: true })), "", "被截断的结果不显示 outcome");
+  assert.equal(outcomeOf(controlStep({ name: "list_agents", result: "free text" })), "", "没有 agent 行的文本不显示计数");
+  assert.equal(outcomeOf(controlStep({ result: '{"timedOut":false}', detail: "wait lead" })), "wait lead", "已有 detail 时 outcome 不覆盖");
+
+  /* 失败的控制工具：不拿结果推导 detail（错误信息走展开体，不在行上伪装成结果） */
+  assert.equal(outcomeOf(controlStep({ result: '{"timedOut":true}', error: true })), "", "失败的 wait_agent 不显示等待超时");
+  assert.equal(outcomeOf(controlStep({ result: '{"timedOut":false}', error: true })), "", "失败的 wait_agent 不显示等待已结束");
+  assert.equal(outcomeOf(controlStep({ name: "list_agents", result: "lead [running] — root agent\nov-test [inactive] — 测试", error: true })), "", "失败的 list_agents 不显示智能体计数");
+  const failedWaitStep = controlStep({ result: '{"timedOut":true}', error: true, err: "wait_agent failed" });
+  renderProgress(summaryOf({ steps: [failedWaitStep], stepsAll: [failedWaitStep] }));
+  const failedWaitRow = stepRowOf("wait_agent");
+  assert.ok(failedWaitRow, "失败的控制工具行仍渲染");
+  assert.equal(failedWaitRow.props["data-error"], "true", "失败的控制工具行标记错误");
+  assert.equal(rawText(ofClass("dsov-stepDetail")[0]), "", "失败时行 detail 为空");
+  assert.equal(rawText(nodes).includes("等待已超时"), false, "失败时不出现等待超时文案");
+  assert.equal(hasClass("dsov-stepIconSwap").length, 1, "失败的控制工具行仍可展开");
+
+  /* 行仍可展开；展开体照常显示 result 原文 */
+  const endedStep = controlStep({ result: '{"timedOut":false}' });
+  renderProgress(summaryOf({ steps: [endedStep], stepsAll: [endedStep] }));
+  const endedRow = stepRowOf("wait_agent");
+  assert.ok(endedRow, "wait_agent 行存在");
+  assert.equal(hasClass("dsov-stepIconSwap").length, 1, "wait_agent 行仍可展开");
+  openStep(endedRow);
+  renderProgress(summaryOf({ steps: [endedStep], stepsAll: [endedStep] }), { keep: true });
+  assert.equal(hasClass("dsov-stepBody").length, 1, "wait_agent 展开后显示展开体");
+  const endedBodyText = hasClass("dsov-stepBodyText").map(rawText);
+  assert.ok(endedBodyText.some((text) => text.includes('{"timedOut":false}')), `展开体保留 result 原文: ${endedBodyText.join(" | ")}`);
+  assert.equal(rawText(ofClass("dsov-stepDetail")[0]), "等待已结束", "展开后行 detail 仍是 outcome");
+
+  /* 折叠 + 渲染串联：tool/result 落到 step.result，行上读出来源一致 */
+  const outcomeFolder = T.createFolder();
+  outcomeFolder.sessionId = "s-control-outcome";
+  T.foldEvent(outcomeFolder, ev("turn/start", { turn: 1 }, 1, 100), W);
+  T.foldEvent(outcomeFolder, ev("tool/call", { callId: "w1", name: "wait_agent", arguments: "{}" }, 2, 101), W);
+  T.foldEvent(outcomeFolder, ev("tool/result", { message: { source: { callId: "w1" }, content: [{ type: "text", text: '{"timedOut":true}' }] } }, 3, 102), W);
+  T.foldEvent(outcomeFolder, ev("tool/call", { callId: "l1", name: "list_agents", arguments: "{}" }, 4, 103), W);
+  T.foldEvent(outcomeFolder, ev("tool/result", { message: { source: { callId: "l1" }, content: [{ type: "text", text: "lead [running] — root agent\nov-test [inactive] — 测试" }] } }, 5, 104), W);
+  const outcomeState = T.buildState(outcomeFolder, { hasMore: false, entries: [] }, 0, "all");
+  assert.equal(outcomeState.steps.length, 2, "两次控制工具调用都在窗口里");
+  assert.equal(outcomeState.steps[0].result, '{"timedOut":true}', "wait_agent 结果折叠进步骤");
+  assert.equal(outcomeState.steps[1].result, "lead [running] — root agent\nov-test [inactive] — 测试", "list_agents 结果折叠进步骤");
+  renderProgress(outcomeState);
+  /* 连续的控制工具调用合成一条聚合行：折叠时只看到组摘要，展开后成员各自的 outcome 回来 */
+  const outcomeGroup = groupRows();
+  assert.equal(outcomeGroup.length, 1, "连续的 wait_agent + list_agents 折叠成一条聚合行");
+  assert.equal(outcomeGroup[0].props["data-group"], "true", "聚合行带 data-group 标记");
+  assert.equal(groupNameOf(outcomeGroup[0]), pt("progress.waitingAgents"), "含 wait_agent 的组名取自 progress.waitingAgents");
+  assert.equal(groupNameOf(outcomeGroup[0]), "等待子代理", "含 wait_agent 的组名是「等待子代理」");
+  assert.equal(groupDetailOf(outcomeGroup[0]), `×1 · ${pt("progress.listingAgents")} ×1`, "混合组 detail 计数 wait 与 list 各一次");
+  assert.equal(groupDetailOf(outcomeGroup[0]), "×1 · 查询智能体 ×1", "混合组 detail 是 ×1 · 查询智能体 ×1");
+  assert.equal(hasClass("dsov-stepGroupBody").length, 0, "聚合行默认折叠，不渲染成员容器");
+  assert.equal(stepRowOf("wait_agent"), undefined, "折叠时没有裸的 wait_agent 行");
+  assert.equal(stepRowOf("list_agents"), undefined, "折叠时没有裸的 list_agents 行");
+  assert.equal(hasClass("dsov-stepIconSwap").length, 1, "聚合行自身是唯一的展开入口");
+  assert.equal(hasClass("dsov-stepChevron").length, 0, "聚合行也没有独立 chevron");
+  openStep(outcomeGroup[0]);
+  renderProgress(outcomeState, { keep: true });
+  assert.equal(hasClass("dsov-stepGroupBody").length, 1, "展开聚合行后出现成员容器");
+  assert.deepEqual(
+    ofClass("dsov-stepDetail").map(rawText),
+    ["×1 · 查询智能体 ×1", "等待已超时", "2 个智能体"],
+    "聚合行 detail 之后是各成员行自己的 outcome"
+  );
+  assert.equal(groupMembersOf().length, 2, "展开后成员容器里是两条原始步骤行");
+  assert.equal(hasClass("dsov-stepIconSwap").length, 3, "展开后聚合行与两个成员行都能再次展开");
+
+  /* 折叠 + 渲染：失败的控制工具即使带 JSON 结果也不推导行 detail */
+  const errorFolder = T.createFolder();
+  errorFolder.sessionId = "s-control-error";
+  T.foldEvent(errorFolder, ev("turn/start", { turn: 1 }, 1, 100), W);
+  T.foldEvent(errorFolder, ev("tool/call", { callId: "w2", name: "wait_agent", arguments: "{}" }, 2, 101), W);
+  T.foldEvent(
+    errorFolder,
+    ev("tool/result", { message: { source: { callId: "w2" }, isError: true, content: [{ type: "text", text: '{"timedOut":true}' }] } }, 3, 102),
+    W
+  );
+  const errorState = T.buildState(errorFolder, { hasMore: false, entries: [] }, 0, "all");
+  assert.equal(errorState.steps.length, 1, "失败的 wait_agent 调用折叠成步骤");
+  assert.equal(errorState.steps[0].error, true, "失败结果把步骤标记为错误");
+  assert.equal(errorState.steps[0].result, '{"timedOut":true}', "失败结果仍然记录 result");
+  renderProgress(errorState);
+  assert.equal(rawText(ofClass("dsov-stepDetail")[0]), "", "折叠出的失败步骤行 detail 为空");
+  assert.equal(rawText(nodes).includes("等待已超时"), false, "失败步骤不显示等待超时文案");
+
+  /* ------------------------------------------------------------------ */
+  /* G. 实时状态带：父代理等待子代理时说明等待数量                       */
+  /* ------------------------------------------------------------------ */
+  const waitLiveStep = { callId: "wait-live", name: "wait_agent", seq: 2, detail: "", full: "", time: now - 2000, done: false, error: false };
+  const liveSub = { childId: "child-live", label: "评审弹层", name: "ov-ux-review", mode: "", seq: 3, time: now - 2500 };
+  const liveSummary = summaryOf({ steps: [waitLiveStep], stepsAll: [waitLiveStep], team: { members: [], tasks: [], subagents: [liveSub] } });
+  const liveNowText = () => {
+    const liveNowNodes = ofClass("dsov-liveNow");
+    assert.equal(liveNowNodes.length, 1, "运行时状态行有当前事项文本");
+    return rawText(liveNowNodes[0]);
+  };
+  P.__setRuntime(runtimeWith({ "child-live": { id: "child-live", running: true } }));
+  renderProgress(liveSummary, { running: true });
+  assert.equal(ofClass("dsov-live")[0].props["data-state"], "running", "等待子代理时状态带仍是运行态");
+  assert.equal(liveNowText(), "等待 1 个子代理", "等待子代理时状态行说明等待数量");
+  assert.equal(liveNowText(), pt("progress.waitingSubagents", { n: 1 }), "等待子代理文案取自字典");
+  assert.equal(liveNowText().includes("wait_agent"), false, "等待子代理时不再只显示工具名");
+
+  /* 多个运行中的子代理：计数累加 */
+  P.__setRuntime(runtimeWith({ "child-live": { running: true }, "child-two": { running: true } }));
+  renderProgress(
+    summaryOf({
+      steps: [waitLiveStep],
+      stepsAll: [waitLiveStep],
+      team: { members: [], tasks: [], subagents: [liveSub, { childId: "child-two", label: "第二路", name: "ov-2", mode: "", seq: 4, time: now - 2400 }] },
+    }),
+    { running: true }
+  );
+  assert.equal(liveNowText(), "等待 2 个子代理", "多个子代理时等待数量累加");
+  assert.equal(liveNowText(), pt("progress.waitingSubagents", { n: 2 }), "多子代理文案同样取自字典");
+
+  /* 没有运行中的子代理：回到工具名 */
+  P.__setRuntime(runtimeWith({ "child-live": { id: "child-live", running: false } }));
+  renderProgress(liveSummary, { running: true });
+  assert.ok(liveNowText().includes("wait_agent"), "没有运行中的子代理时仍显示工具名");
+  assert.equal(liveNowText().includes("等待 1 个子代理"), false, "没有运行中的子代理时不说等待子代理");
+
+  /* 只有 wait_agent 才换成等待文案：其它工具运行时照旧 */
+  P.__setRuntime(runtimeWith({ "child-live": { id: "child-live", running: true } }));
+  const bashLiveStep = { callId: "bash-live", name: "bash", seq: 1, detail: "npm test", full: "npm test", time: now - 1500, done: false, error: false };
+  renderProgress(summaryOf({ steps: [bashLiveStep], stepsAll: [bashLiveStep], team: { members: [], tasks: [], subagents: [liveSub] } }), { running: true });
+  assert.ok(liveNowText().includes("bash"), "非等待工具仍显示自己的名字");
+  assert.equal(liveNowText().includes("等待 1 个子代理"), false, "非等待工具不显示等待子代理文案");
+
+  /* 等待确认（审批）时也不改文案：liveState 是 waiting */
+  renderProgress(liveSummary, { running: true, waiting: true });
+  assert.equal(ofClass("dsov-live")[0].props["data-state"], "waiting", "等待确认时状态带切到等待态");
+  assert.ok(liveNowText().includes("wait_agent"), "等待确认时仍显示工具名");
+  assert.equal(liveNowText().includes("等待 1 个子代理"), false, "等待确认时不换成等待子代理文案");
+
+  /* 时间线冲刷 / 旧轮：不显示等待子代理文案（步骤行仍是 wait_agent） */
+  P.__setRuntime(runtimeWith({ "child-live": { id: "child-live", running: true } }));
+  renderProgress(liveSummary, { running: true, asOf: now - 1000 });
+  assert.equal(ofClass("dsov-live").length, 0, "冲刷时不显示实时状态带");
+  assert.equal(rawText(nodes).includes("等待 1 个子代理"), false, "冲刷时不出现等待子代理文案");
+  assert.ok(rawText(nodes).includes("wait_agent"), "冲刷时步骤行仍是 wait_agent");
+  renderProgress(liveSummary, { running: true, waiting: true, asOf: now - 1000 });
+  assert.ok(liveNowText().includes("wait_agent"), "冲刷 + 等待确认时状态行仍是工具名");
+  assert.equal(liveNowText().includes("等待 1 个子代理"), false, "冲刷 + 等待确认时不显示等待子代理文案");
+  renderProgress(summaryOf({ ...liveSummary, scope: "turn:1", latestTurn: 2, turns: [1, 2] }), { running: true });
+  assert.equal(ofClass("dsov-live").length, 0, "看旧轮时不显示实时状态带");
+  assert.equal(rawText(nodes).includes("等待 1 个子代理"), false, "看旧轮时不出现等待子代理文案");
+  assert.ok(rawText(nodes).includes("wait_agent"), "看旧轮时步骤行仍是 wait_agent");
+
+  /* ------------------------------------------------------------------ */
+  /* H. 连续控制工具调用聚合：groupControlSteps + 聚合行渲染              */
+  /* ------------------------------------------------------------------ */
+  /* H0. 新增字典键（zh/en key 对齐由文件头的 parity 断言保证）与组容器样式 */
+  for (const key of ["progress.waitingAgents", "progress.listingAgents", "progress.expandCalls", "progress.collapseCalls"]) {
+    assert.equal(typeof P.zh[key], "string", `zh 字典有 ${key}`);
+    assert.equal(typeof P.en[key], "string", `en 字典有 ${key}`);
+  }
+  assert.equal(P.zh["progress.waitingAgents"], "等待子代理", "zh 组名「等待子代理」");
+  assert.equal(P.zh["progress.listingAgents"], "查询智能体", "zh 组名「查询智能体」");
+  assert.equal(P.zh["progress.expandCalls"], "展开查看各次调用", "zh 展开提示");
+  assert.equal(P.zh["progress.collapseCalls"], "收起各次调用", "zh 收起提示");
+  assert.equal(P.en["progress.waitingAgents"], "Waiting for subagents", "en 组名 Waiting for subagents");
+  assert.equal(P.en["progress.listingAgents"], "List agents", "en 组名 List agents");
+  assert.equal(P.en["progress.expandCalls"], "Show individual calls", "en 展开提示");
+  assert.equal(P.en["progress.collapseCalls"], "Hide individual calls", "en 收起提示");
+  assert.ok(flatSrc.includes(".dsov-stepGroupBody{"), "聚合行的成员容器有缩进样式");
+
+  /* H1. groupControlSteps：连续控制工具调用合成一个条目，start 保留原始索引 */
+  const gWaitA = { name: "wait_agent", callId: "gc-w1", seq: 1 };
+  const gWaitB = { name: "wait_agent", callId: "gc-w2", seq: 2 };
+  const gListA = { name: "list_agents", callId: "gc-l1", seq: 3 };
+  const gBash = { name: "bash", callId: "gc-b1", seq: 4 };
+  assert.equal(typeof P.groupControlSteps, "function", "groupControlSteps 已从 _test 导出");
+  assert.deepEqual(P.groupControlSteps([]), [], "空数组没有条目");
+  assert.deepEqual(P.groupControlSteps(undefined), [], "undefined 输入按空处理");
+  assert.deepEqual(P.groupControlSteps(null), [], "null 输入按空处理");
+  assert.deepEqual(P.groupControlSteps("steps"), [], "非数组输入按空处理");
+
+  const gSingleWait = P.groupControlSteps([gWaitA]);
+  assert.equal(gSingleWait.length, 1, "单个 wait_agent 只有一个条目");
+  assert.equal(gSingleWait[0].steps.length, 1, "单个控制工具不聚合");
+  assert.equal(gSingleWait[0].start, 0, "单个条目从原始索引 0 开始");
+  assert.equal(gSingleWait[0].steps[0], gWaitA, "单个控制工具保持普通条目并保留原对象");
+  const gSingleList = P.groupControlSteps([gListA]);
+  assert.equal(gSingleList.length, 1, "单个 list_agents 只有一个条目");
+  assert.equal(gSingleList[0].steps.length, 1, "单个 list_agents 不聚合");
+  assert.equal(gSingleList[0].start, 0, "单个 list 条目的 start 是 0");
+  assert.equal(gSingleList[0].steps[0], gListA, "单个 list 保留原对象");
+  const gSingleTool = P.groupControlSteps([gBash]);
+  assert.equal(gSingleTool.length, 1, "单个普通工具只有一个条目");
+  assert.equal(gSingleTool[0].steps.length, 1, "普通工具不聚合");
+  assert.equal(gSingleTool[0].steps[0], gBash, "普通工具原对象保留");
+
+  const gPair = P.groupControlSteps([gWaitA, gWaitB]);
+  assert.equal(gPair.length, 1, "两条连续 wait_agent 合成一个条目");
+  assert.equal(gPair[0].steps.length, 2, "条目含两条原始步骤");
+  assert.equal(gPair[0].start, 0, "条目从原始索引 0 开始");
+  assert.deepEqual(gPair[0].steps, [gWaitA, gWaitB], "条目按原始顺序保留步骤");
+
+  const gTriple = P.groupControlSteps([gWaitA, gListA, gWaitB]);
+  assert.equal(gTriple.length, 1, "wait/list 混排的连续调用仍合成一个条目");
+  assert.equal(gTriple[0].steps.length, 3, "混排条目含全部三条原始步骤");
+  assert.deepEqual(gTriple[0].steps, [gWaitA, gListA, gWaitB], "混排条目顺序不变");
+
+  const gMixed = P.groupControlSteps([gWaitA, gListA, gBash, gWaitB, gWaitB]);
+  assert.equal(gMixed.length, 3, "被普通工具打断后重新聚合");
+  assert.deepEqual(
+    gMixed.map((entry) => [entry.start, entry.steps.length]),
+    [
+      [0, 2],
+      [2, 1],
+      [3, 2],
+    ],
+    "start 与长度对应原始索引"
+  );
+  assert.equal(gMixed[0].steps[0], gWaitA, "首组从 wait 开始");
+  assert.equal(gMixed[1].steps[0], gBash, "普通工具自成一个条目");
+  assert.equal(gMixed[2].start, 3, "第二个聚合组从原始索引 3 开始");
+
+  const gTolerated = P.groupControlSteps([null, undefined, gWaitA, gWaitB, "row"]);
+  assert.equal(gTolerated.length, 4, "非记录值各自成条，不参与聚合");
+  assert.equal(gTolerated[0].steps[0], null, "null 原样保留");
+  assert.equal(gTolerated[1].steps[0], undefined, "undefined 原样保留");
+  assert.deepEqual(gTolerated[2].steps, [gWaitA, gWaitB], "记录值之间仍可聚合");
+  assert.equal(gTolerated[2].start, 2, "聚合条目 start 仍按原始索引");
+  assert.equal(gTolerated[3].steps[0], "row", "非记录的尾部原样保留");
+
+  const gBroken = P.groupControlSteps([gWaitA, { name: "approval", callId: "gc-a1" }, gWaitB]);
+  assert.equal(gBroken.length, 3, "审批行打断连续的等待调用");
+  assert.deepEqual(
+    gBroken.map((entry) => entry.steps.length),
+    [1, 1, 1],
+    "被打断的等待各自是单条普通条目"
+  );
+
+  /* H2. 纯 wait 连续两条：折叠成一条聚合行 */
+  const gWaitEndedStep = controlStep({ callId: "gr-w1", result: '{"timedOut":false}', seq: 1, time: now - 3000, endTime: now - 2500 });
+  const gWaitTimeoutStep = controlStep({ callId: "gr-w2", result: '{"timedOut":true}', seq: 2, time: now - 2400, endTime: now - 2300 });
+  const gWaitPairSummary = summaryOf({ steps: [gWaitEndedStep, gWaitTimeoutStep], stepsAll: [gWaitEndedStep, gWaitTimeoutStep] });
+  renderProgress(gWaitPairSummary);
+  assert.equal(groupRows().length, 1, "两条连续 wait_agent 折叠成一条聚合行");
+  const gWaitGroup = groupRows()[0];
+  assert.equal(groupNameOf(gWaitGroup), pt("progress.waitingAgents"), "纯 wait 组名取自 progress.waitingAgents");
+  assert.equal(groupNameOf(gWaitGroup), "等待子代理", "纯 wait 组名是「等待子代理」");
+  assert.equal(groupDetailOf(gWaitGroup), "×2", "纯 wait 组 detail 是 ×2");
+  assert.equal(gWaitGroup.props["data-open"], undefined, "聚合行本身默认没有 data-open");
+  assert.equal(hasClass("dsov-stepGroupBody").length, 0, "折叠时不渲染成员容器");
+  assert.equal(stepRowOf("wait_agent"), undefined, "折叠时没有裸的 wait_agent 行");
+  assert.equal(stepRows().length, 0, "折叠时普通步骤行数为 0");
+  assert.equal(hasClass("dsov-stepIconSwap").length, 1, "折叠时只有聚合行的图标槽");
+  const gWaitSwap = swapOf(gWaitGroup);
+  assert.equal(gWaitSwap.props.className, "dsov-stepIconSwap", "聚合行行首是可点击的图标槽");
+  assert.equal(gWaitSwap.props.title, pt("progress.expandCalls"), "折叠时图标槽 title 取自 progress.expandCalls");
+  assert.equal(gWaitSwap.props.title, "展开查看各次调用", "折叠时图标槽 title 是「展开查看各次调用」");
+  assert.equal(gWaitSwap.props["data-open"], "false", "折叠时图标槽标记关闭");
+  assert.equal(gWaitSwap.children[1].props.className, "dsov-chevron dsov-stepSwapChevron", "图标槽里仍是替换 chevron");
+  assert.equal(groupIconStatus(gWaitGroup), "completed", "全部成员完成时组图标是 completed");
+  assert.equal(gWaitGroup.props["data-error"], "false", "没有成员失败时组行不标错误");
+  assert.equal(gWaitGroup.props["data-waiting"], "false", "没有等待步时组行不标等待");
+  assert.equal(rawText(gWaitGroup).includes("wait_agent"), false, "聚合行不暴露原始工具名");
+  assert.equal(gWaitGroup.props.title, pt("progress.expandCalls"), "折叠时组行 title 也提示展开");
+
+  /* H3. 纯 list 连续两条 */
+  const gListStepA = controlStep({ callId: "gr-l1", name: "list_agents", result: "lead [running] — root agent\nov-test [inactive] — 测试", seq: 3, time: now - 2200, endTime: now - 2100 });
+  const gListStepB = controlStep({ callId: "gr-l2", name: "list_agents", result: "(no subagents)", seq: 4, time: now - 2000, endTime: now - 1950 });
+  renderProgress(summaryOf({ steps: [gListStepA, gListStepB], stepsAll: [gListStepA, gListStepB] }));
+  assert.equal(groupRows().length, 1, "两条连续 list_agents 折叠成一条聚合行");
+  assert.equal(groupNameOf(groupRows()[0]), pt("progress.listingAgents"), "纯 list 组名取自 progress.listingAgents");
+  assert.equal(groupNameOf(groupRows()[0]), "查询智能体", "纯 list 组名是「查询智能体」");
+  assert.equal(groupDetailOf(groupRows()[0]), "×2", "纯 list 组 detail 是 ×2");
+  assert.equal(stepRowOf("list_agents"), undefined, "折叠时没有裸的 list_agents 行");
+
+  /* H4. 混合 wait + list：组名取「含 wait」，detail 分别计数 */
+  renderProgress(summaryOf({ steps: [gWaitEndedStep, gListStepA], stepsAll: [gWaitEndedStep, gListStepA] }));
+  assert.equal(groupRows().length, 1, "wait + list 混合调用也折叠成一条聚合行");
+  assert.equal(groupNameOf(groupRows()[0]), "等待子代理", "混合组按「含 wait」命名");
+  assert.equal(groupDetailOf(groupRows()[0]), `×1 · ${pt("progress.listingAgents")} ×1`, "混合组 detail 复用 listingAgents 文案");
+  assert.equal(groupDetailOf(groupRows()[0]), "×1 · 查询智能体 ×1", "混合组 detail 是 ×1 · 查询智能体 ×1");
+  renderProgress(summaryOf({ steps: [gWaitEndedStep, gListStepA, gWaitTimeoutStep], stepsAll: [gWaitEndedStep, gListStepA, gWaitTimeoutStep] }));
+  assert.equal(groupRows().length, 1, "三条连续控制调用仍合成一条聚合行");
+  assert.equal(groupNameOf(groupRows()[0]), "等待子代理", "三连混合组仍按「含 wait」命名");
+  assert.equal(groupDetailOf(groupRows()[0]), "×2 · 查询智能体 ×1", "三连混合组 detail 分别计数 wait 与 list");
+  renderProgress(summaryOf({ steps: [gListStepA, gWaitEndedStep], stepsAll: [gListStepA, gWaitEndedStep] }));
+  assert.equal(groupNameOf(groupRows()[0]), "等待子代理", "list 在前、wait 在后的混合组同样按「含 wait」命名");
+  assert.equal(groupDetailOf(groupRows()[0]), "×1 · 查询智能体 ×1", "混合组计数与成员顺序无关");
+
+  /* H5. 单个控制工具调用仍走普通步骤行 */
+  renderProgress(summaryOf({ steps: [gWaitEndedStep], stepsAll: [gWaitEndedStep] }));
+  assert.equal(groupRows().length, 0, "单个 wait_agent 不聚合");
+  assert.ok(stepRowOf("wait_agent"), "单个 wait_agent 仍是普通步骤行");
+  assert.equal(rawText(ofClass("dsov-stepDetail")[0]), "等待已结束", "单个 wait_agent 保留自己的 outcome");
+  renderProgress(summaryOf({ steps: [gListStepA], stepsAll: [gListStepA] }));
+  assert.equal(groupRows().length, 0, "单个 list_agents 不聚合");
+  assert.ok(stepRowOf("list_agents"), "单个 list_agents 仍是普通步骤行");
+  assert.equal(rawText(ofClass("dsov-stepDetail")[0]), "2 个智能体", "单个 list_agents 保留自己的 outcome");
+
+  /* H6. 展开 / 收起聚合行：成员行恢复各自的 name/detail */
+  renderProgress(gWaitPairSummary);
+  openStep(groupRows()[0]);
+  renderProgress(gWaitPairSummary, { keep: true });
+  assert.equal(hasClass("dsov-stepGroupBody").length, 1, "展开后出现成员容器");
+  assert.equal(groupRows()[0].children[0].props["data-open"], "true", "展开后图标槽标记打开");
+  assert.equal(groupRows()[0].children[0].props.title, pt("progress.collapseCalls"), "展开后图标槽 title 取自 progress.collapseCalls");
+  assert.equal(groupRows()[0].props.title, pt("progress.collapseCalls"), "展开后组行 title 也提示收起");
+  const gMembers = groupMembersOf();
+  assert.equal(gMembers.length, 2, "成员容器里是两条原始步骤行");
+  assert.deepEqual(
+    gMembers.map((row) => rawText(childOfClass(row, "dsov-stepName"))),
+    ["wait_agent", "wait_agent"],
+    "成员行保留自己的工具名"
+  );
+  assert.deepEqual(
+    gMembers.map((row) => rawText(childOfClass(row, "dsov-stepDetail"))),
+    ["等待已结束", "等待已超时"],
+    "成员行恢复各自的 outcome detail"
+  );
+  assert.deepEqual(
+    ofClass("dsov-stepDetail").map(rawText),
+    ["×2", "等待已结束", "等待已超时"],
+    "聚合行 detail 仍在，成员 detail 追加在后"
+  );
+  assert.equal(stepRows().length, 2, "展开后普通步骤行数等于成员数");
+  assert.equal(hasClass("dsov-stepIconSwap").length, 3, "聚合行与两个成员行都有图标槽");
+  /* 成员行保留自己的展开能力：展开的是它自己的 result，折叠状态各自独立 */
+  openStep(gMembers[0]);
+  renderProgress(gWaitPairSummary, { keep: true });
+  assert.equal(hasClass("dsov-stepBody").length, 1, "展开成员行后出现它自己的展开体");
+  assert.ok(rawText(hasClass("dsov-stepBody")[0]).includes('{"timedOut":false}'), "成员展开体是它自己的 result");
+  assert.equal(groupRows()[0].children[0].props["data-open"], "true", "成员展开不影响组的展开状态");
+  groupRows()[0].props.onClick();
+  renderProgress(gWaitPairSummary, { keep: true });
+  assert.equal(hasClass("dsov-stepGroupBody").length, 0, "点击组行收起后成员容器消失");
+  assert.equal(stepRows().length, 0, "收起后成员行消失");
+  assert.equal(hasClass("dsov-stepBody").length, 0, "收起后成员的展开体也消失");
+  assert.equal(groupRows()[0].children[0].props["data-open"], "false", "收起后图标槽恢复关闭");
+  assert.equal(groupDetailOf(groupRows()[0]), "×2", "收起后聚合行恢复自己的一行摘要");
+
+  /* H7. 组状态：完成 / 运行中 / 错误 */
+  const gRunningWait = controlStep({ callId: "gr-w3", result: "", seq: 6, time: now - 1000, endTime: 0, done: false, error: false });
+  const gRunningPair = summaryOf({ steps: [gWaitEndedStep, gRunningWait], stepsAll: [gWaitEndedStep, gRunningWait] });
+  renderProgress(gRunningPair);
+  assert.equal(groupIconStatus(groupRows()[0]), "in_progress", "有成员 done !== true 时组图标是 in_progress");
+  renderProgress(gWaitPairSummary);
+  assert.equal(groupIconStatus(groupRows()[0]), "completed", "全部成员完成时组图标是 completed");
+  const gFailedWait = controlStep({ callId: "gr-w4", result: '{"timedOut":true}', seq: 7, time: now - 900, endTime: now - 800, error: true, err: "wait_agent failed" });
+  const gErrorPair = summaryOf({ steps: [gWaitEndedStep, gFailedWait], stepsAll: [gWaitEndedStep, gFailedWait] });
+  renderProgress(gErrorPair);
+  assert.equal(groupRows()[0].props["data-error"], "true", "组内含 error 成员时组行标 data-error");
+  assert.equal(groupIconStatus(groupRows()[0]), "completed", "错误成员自身 done=true 时组图标仍按完成渲染");
+
+  /* H8. 时间线冲刷 / 旧轮：折叠组图标不进入等待或运行态 */
+  renderProgress(gWaitPairSummary, { running: true, asOf: now - 1000 });
+  assert.equal(groupRows().length, 1, "冲刷视图仍聚合");
+  assert.equal(groupIconStatus(groupRows()[0]), "completed", "冲刷到两条等待都结束后组图标是 completed");
+  assert.equal(groupRows()[0].props["data-waiting"], "false", "冲刷时组行不标等待");
+  assert.equal(groupRows()[0].props["data-active"], undefined, "冲刷时组行不带 data-active");
+  renderProgress(summaryOf({ ...gWaitPairSummary, scope: "turn:1", latestTurn: 2, turns: [1, 2] }), { running: true });
+  assert.equal(groupIconStatus(groupRows()[0]), "completed", "旧轮视图的已完成组仍是 completed");
+  assert.equal(groupRows()[0].props["data-waiting"], "false", "旧轮视图组行不标等待");
+  assert.equal(groupRows()[0].props["data-active"], undefined, "旧轮视图组行不带 data-active");
+
+  /* H9. 折叠时组内含 liveStep：组行带 data-active */
+  renderProgress(gRunningPair, { running: true });
+  assert.equal(groupRows()[0].props["data-active"], "true", "折叠组内含 liveStep 时组行带 data-active");
+  assert.equal(groupIconStatus(groupRows()[0]), "in_progress", "运行中组图标是 in_progress");
+  openStep(groupRows()[0]);
+  renderProgress(gRunningPair, { keep: true, running: true });
+  assert.equal(groupRows()[0].props["data-active"], undefined, "展开后组行不再带 data-active");
+  const gLiveMembers = groupMembersOf();
+  assert.equal(gLiveMembers[0].props["data-active"], undefined, "已完成的成员行不带 data-active");
+  assert.equal(gLiveMembers[1].props["data-active"], "true", "运行中的成员行自己带 data-active");
+
+  /* H10. 组内含 waitingIndex：折叠时 waiting 图标，展开后等待落在对应成员行 */
+  renderProgress(gRunningPair, { running: true, waiting: true });
+  assert.equal(groupIconStatus(groupRows()[0]), "waiting", "折叠时组内含等待步显示 waiting 图标");
+  assert.equal(groupRows()[0].props["data-waiting"], "true", "折叠时组行标 data-waiting");
+  assert.equal(groupRows()[0].props["data-active"], undefined, "等待确认时组行不带 data-active");
+  openStep(groupRows()[0]);
+  renderProgress(gRunningPair, { keep: true, running: true, waiting: true });
+  const gWaitingMembers = groupMembersOf();
+  assert.equal(gWaitingMembers.length, 2, "展开后成员行按原顺序渲染");
+  assert.equal(gWaitingMembers[0].props["data-waiting"], "false", "已完成的成员不标等待");
+  assert.equal(rowIconStatus(gWaitingMembers[0]), "completed", "已完成成员行的图标仍是 completed");
+  assert.equal(gWaitingMembers[1].props["data-waiting"], "true", "等待步对应的成员行标 data-waiting");
+  assert.equal(rowIconStatus(gWaitingMembers[1]), "waiting", "等待步成员行用 waiting 图标");
+  assert.equal(groupRows()[0].props["data-waiting"], "false", "展开后等待状态落在成员行，组行不再标等待");
+
+  /* H11. 「全部步骤」视图仍聚合 */
+  const gFillers = Array.from({ length: 6 }, (_, index) => ({
+    callId: `gr-r${index}`,
+    name: "read",
+    seq: 10 + index,
+    detail: `f${index}.md`,
+    full: `f${index}.md`,
+    time: now - 6000 + index * 100,
+    endTime: now - 5900 + index * 100,
+    done: true,
+    error: false,
+  }));
+  const gAllSummary = summaryOf({ steps: gFillers, stepsAll: [...gFillers, gWaitEndedStep, gWaitTimeoutStep] });
+  renderProgress(gAllSummary);
+  assert.equal(groupRows().length, 0, "最近步骤窗口只含普通工具时不出现聚合行");
+  assert.equal(stepRows().length, 6, "折叠窗口渲染六条普通步骤行");
+  const gMoreToggle = ofClass("dsov-moreSteps");
+  assert.equal(gMoreToggle.length, 1, "窗口外还有步骤时提供展开控制");
+  gMoreToggle[0].props.onClick();
+  renderProgress(gAllSummary, { keep: true });
+  assert.equal(groupRows().length, 1, "全部步骤视图仍把连续控制调用聚合");
+  assert.equal(stepRows().length, 6, "全部步骤视图里普通步骤各占一行");
+  assert.equal(stepRowOf("wait_agent"), undefined, "全部步骤视图里等待调用不单独成行");
+  assert.equal(groupDetailOf(groupRows()[0]), "×2", "全部步骤视图的组 detail 不变");
+
+  /* H12. 组内追加成员：只有组首行是新的才播放入场动画 */
+  const gSeedStep = { callId: "gr-seed", name: "read", seq: 20, detail: "seed.md", full: "seed.md", time: now - 5000, endTime: now - 4900, done: true, error: false };
+  const gSeedSummary = summaryOf({ steps: [gSeedStep], stepsAll: [gSeedStep] });
+  const gGrowOne = summaryOf({ steps: [gSeedStep, gWaitEndedStep], stepsAll: [gSeedStep, gWaitEndedStep] });
+  const gGrowTwo = summaryOf({ steps: [gSeedStep, gWaitEndedStep, gWaitTimeoutStep], stepsAll: [gSeedStep, gWaitEndedStep, gWaitTimeoutStep] });
+  renderProgress(gSeedSummary);
+  renderProgress(gGrowOne, { keep: true });
+  assert.equal(stepRowOf("wait_agent").props["data-enter"], "true", "首次出现的单个等待步骤行播放入场动画");
+  renderProgress(gGrowTwo, { keep: true });
+  assert.equal(groupRows().length, 1, "同一等待调用再出现时并入聚合行");
+  assert.equal(groupRows()[0].props["data-enter"], undefined, "组首行已见过时追加成员不重播入场动画");
+  renderProgress(gSeedSummary);
+  renderProgress(gGrowTwo, { keep: true });
+  assert.equal(groupRows()[0].props["data-enter"], "true", "组首行首次出现时聚合行播放入场动画");
+  assert.equal(groupRows()[0].props.style.animationDelay, "0ms", "首个新聚合行的入场延迟从 0 开始");
+
+  P.__setRuntime(null);
 }
 
 console.log("\nALL TESTS PASSED");

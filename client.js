@@ -77,7 +77,7 @@ window.__ModuleLoader__.load({
     const RELEASE_TAGS_API_URL = "https://api.github.com/repos/LingF/dsh-conversation-overview/tags?per_page=100";
     const TAGS_URL = "https://github.com/LingF/dsh-conversation-overview/tags";
     /* keep in sync with package.json */
-    const PLUGIN_VERSION = "1.8.1";
+    const PLUGIN_VERSION = "1.9.0";
     const LATEST_CACHE_KEY = "dsh.conversationOverview.latestRelease";
     const LATEST_CACHE_TTL = 6 * 60 * 60 * 1000;
     const latestStore = { tag: null, via: "release", loaded: false, inflight: null };
@@ -512,6 +512,19 @@ window.__ModuleLoader__.load({
       "state.loadingStalled": "更早的记录未能载入",
       "state.reloadHistory.title": "重新开始载入更早的记录",
       "intro.newTurn": "第 {n} 轮对话开始",
+      "progress.stepPurpose": "作用",
+      "progress.waitEnded": "等待已结束",
+      "progress.waitTimeout": "等待已超时",
+      "progress.agentCount": "{n} 个智能体",
+      "progress.waitingSubagents": "等待 {n} 个子代理",
+      "progress.waitingAgents": "等待子代理",
+      "progress.listingAgents": "查询智能体",
+      "progress.expandCalls": "展开查看各次调用",
+      "progress.collapseCalls": "收起各次调用",
+      "subagent.mode.oneShot": "一次性",
+      "subagent.mode.continuable": "可继续",
+      "subagent.mode.external": "外部",
+      "subagent.mode.unknown": "未知",
       "progress.stepCommand": "命令 / 参数",
       "progress.stepResult": "输出",
       "progress.stepError": "错误",
@@ -859,6 +872,19 @@ window.__ModuleLoader__.load({
       "state.loadingStalled": "Earlier history could not be loaded",
       "state.reloadHistory.title": "Restart loading earlier history",
       "intro.newTurn": "Turn {n} started",
+      "progress.stepPurpose": "Purpose",
+      "progress.waitEnded": "Wait ended",
+      "progress.waitTimeout": "Wait timed out",
+      "progress.agentCount": "{n} agents",
+      "progress.waitingSubagents": "Waiting for {n} subagents",
+      "progress.waitingAgents": "Waiting for subagents",
+      "progress.listingAgents": "List agents",
+      "progress.expandCalls": "Show individual calls",
+      "progress.collapseCalls": "Hide individual calls",
+      "subagent.mode.oneShot": "One-shot",
+      "subagent.mode.continuable": "Continuable",
+      "subagent.mode.external": "External",
+      "subagent.mode.unknown": "Unknown",
       "progress.stepCommand": "Command / args",
       "progress.stepResult": "Output",
       "progress.stepError": "Error",
@@ -2955,6 +2981,35 @@ window.__ModuleLoader__.load({
       });
     }
 
+    /** Polling/listing control tools whose consecutive calls read as one step. */
+    const CONTROL_STEP_NAMES = new Set(["wait_agent", "list_agents"]);
+
+    /**
+     * Collapse one consecutive run of control tool calls into one display entry.
+     * A lone wait/list stays a normal step row; runs of two or more share a row
+     * holding their original steps and raw indices (for keys and waiting state).
+     */
+    function groupControlSteps(steps) {
+      const list = Array.isArray(steps) ? steps : [];
+      const groups = [];
+      let index = 0;
+      while (index < list.length) {
+        const step = list[index];
+        if (isRecord(step) && CONTROL_STEP_NAMES.has(step.name)) {
+          let end = index + 1;
+          while (end < list.length && isRecord(list[end]) && CONTROL_STEP_NAMES.has(list[end].name)) end += 1;
+          if (end - index > 1) {
+            groups.push({ steps: list.slice(index, end), start: index });
+            index = end;
+            continue;
+          }
+        }
+        groups.push({ steps: [step], start: index });
+        index += 1;
+      }
+      return groups;
+    }
+
     /** Stable identity of one step across renders (callless rows fall back to name|seq). */
     function stepIdentityOf(step) {
       if (!isRecord(step)) return "";
@@ -3161,7 +3216,11 @@ window.__ModuleLoader__.load({
 
     function stepDetail(name, args) {
       if (!isRecord(args)) return "";
-      const keys = ["file_path", "path", "command", "pattern", "url", "query", "prompt", "subject", "description", "name", "uri", "target", "id"];
+      /* `description` is the short, tool-supplied label (what the host chat row shows);
+         `prompt` is the full instruction. Prefer the label for the one-line row, then
+         fall back to the prompt for tools that do not carry one. `subject` still wins
+         for board tasks, whose description is body text rather than a title. */
+      const keys = ["file_path", "path", "command", "pattern", "url", "query", "subject", "description", "prompt", "agent", "task_id", "job_id", "name", "uri", "target", "id"];
       let text = "";
       for (const key of keys) {
         const value = args[key];
@@ -3178,7 +3237,7 @@ window.__ModuleLoader__.load({
     /** Untruncated target text for hover/copy (whitespace preserved, hard cap 4000). */
     function stepFull(name, args) {
       if (!isRecord(args)) return "";
-      const keys = ["file_path", "path", "command", "pattern", "url", "query", "prompt", "subject", "description", "name", "uri", "target", "id"];
+      const keys = ["file_path", "path", "command", "pattern", "url", "query", "prompt", "subject", "description", "agent", "task_id", "job_id", "name", "uri", "target", "id"];
       let text = "";
       for (const key of keys) {
         const value = args[key];
@@ -3189,6 +3248,42 @@ window.__ModuleLoader__.load({
       }
       if (text === "" && Array.isArray(args.queries) && typeof args.queries[0] === "string") text = args.queries[0];
       return text.length > 4000 ? text.slice(0, 4000) : text;
+    }
+
+    /** Code points kept for the one-line purpose shown atop an expanded step. */
+    const STEP_PURPOSE_LIMIT = 160;
+
+    /**
+     * The tool call's own one-line purpose summary. bash/pwsh (and the
+     * delegation tools) take a `description` argument written for exactly this:
+     * a short active-voice label of what the call does. The host chat row shows
+     * it, so the overview's expanded body leads with the same sentence. Only
+     * the first non-empty line is kept, since longer task descriptions carry
+     * their title there.
+     */
+    function stepPurpose(name, args) {
+      if (!isRecord(args)) return "";
+      let source = typeof args.description === "string" ? args.description : "";
+      /* Shared-board descriptions are task body text, not display labels: the
+         subject is the concise purpose for create/edit, and other transitions carry
+         no one-line purpose at all. */
+      if ((name === "team_task_create" || name === "team_task_update") && typeof args.subject === "string" && args.subject.trim() !== "") {
+        source = args.subject;
+      }
+      if (source === "") return "";
+      let line = "";
+      for (const part of source.split(/\r?\n/)) {
+        const trimmed = part.trim();
+        if (trimmed !== "") {
+          line = trimmed;
+          break;
+        }
+      }
+      if (line === "") return "";
+      /* Count code points, not UTF-16 units: the cap must never split a surrogate
+         pair and leave an isolated half (an emoji would render as a replacement). */
+      const chars = Array.from(line);
+      return chars.length > STEP_PURPOSE_LIMIT ? `${chars.slice(0, STEP_PURPOSE_LIMIT - 1).join("")}…` : line;
     }
 
     /** Shorter assistant messages are asides (status lines, "done."), not documents. */
@@ -3396,6 +3491,9 @@ window.__ModuleLoader__.load({
           const subRecord = {
             childId: data.childId,
             label: typeof data.label === "string" ? data.label : "",
+            /* v3 catalogs carry the agent name (e.g. the station agent or the
+               subagent's chosen name); older records leave it empty. */
+            name: typeof data.name === "string" ? data.name : "",
             mode: typeof data.mode === "string" ? data.mode : "",
             seq: event.seq,
             time: typeof event.time === "number" ? event.time : 0,
@@ -3468,7 +3566,17 @@ window.__ModuleLoader__.load({
           const name = data.name;
           const args = parseArgs(data.arguments);
           const callBucket = turnBucket(folder, folder.currentTurn);
-          addStep(folder, callBucket, { callId, name, detail: stepDetail(name, args), full: stepFull(name, args), teamKey: teamStepKey(name, args), done: false, seq: event.seq, time: event.time });
+          addStep(folder, callBucket, {
+            callId,
+            name,
+            detail: stepDetail(name, args),
+            full: stepFull(name, args),
+            purpose: stepPurpose(name, args),
+            teamKey: teamStepKey(name, args),
+            done: false,
+            seq: event.seq,
+            time: event.time,
+          });
           folder.stats.toolCalls += 1;
           callBucket.stats.toolCalls += 1;
           if (name === "bash") {
@@ -5317,6 +5425,14 @@ function FileTypeIcon(props) {
       failed: "team.phase.failed",
     };
 
+    /* Subagent catalog modes are internal tokens; show the localized label. */
+    const SUBAGENT_MODE_KEYS = {
+      "one-shot": "subagent.mode.oneShot",
+      continuable: "subagent.mode.continuable",
+      external: "subagent.mode.external",
+      unknown: "subagent.mode.unknown",
+    };
+
     const GOAL_PHASE_KEYS = {
       active: "goal.active",
       paused: "goal.paused",
@@ -5617,8 +5733,32 @@ function FileTypeIcon(props) {
           h("span", { className: "dsov-time", title: timeTitle(task.time) }, fmtTime(task.time))
         );
       };
-      const subRow = (sub, depth) => {
+      /* Whether a subagent child is still working right now. The parent log has no
+         settled event for a continuable child, so the live roster is the only
+         truthful source; historical or scrubbed views never consult it. */
+      const liveWindow = asOfTime === null && liveScopeMatches(summary.scope, summary.latestTurn);
+      const liveSubagentRunning = (childId) => {
+        if (liveWindow !== true || typeof childId !== "string" || childId === "") return false;
+        const rosterRow = sessionListRow(childId);
+        return rosterRow !== null && rosterRow.running === true;
+      };
+      const runningSubagents = liveWindow === true ? subagents.filter((sub) => liveSubagentRunning(sub.childId)) : [];
+      const subRow = (sub, depth, nested) => {
         const flash = flashOf(`subagent-${sub.childId}`);
+        const label = sub.label !== "" ? sub.label : sub.childId;
+        const agentName = typeof sub.name === "string" && sub.name !== "" ? sub.name : "";
+        /* Nested under the creating step the parent row already carries the task
+           label, so the child's own agent name leads; standalone rows keep the label. */
+        const shown = nested === true && agentName !== "" ? agentName : label;
+        const running = liveSubagentRunning(sub.childId);
+        const external = sub.mode === "external";
+        /* External catalog entries are not local sessions: only local children can
+           be opened in the workspace. */
+        const canSwitch = typeof sub.childId === "string" && sub.childId !== "" && !external && canNavigateSession();
+        const modeLabel = sub.mode !== "" ? (SUBAGENT_MODE_KEYS[sub.mode] ? t(SUBAGENT_MODE_KEYS[sub.mode]) : sub.mode) : "";
+        const detailParts = [label];
+        if (agentName !== "" && agentName !== shown) detailParts.push(agentName);
+        if (modeLabel !== "") detailParts.push(modeLabel);
         return h(
           "div",
           {
@@ -5626,12 +5766,20 @@ function FileTypeIcon(props) {
             key: `subagent-${sub.childId}`,
             "data-depth": depth > 0 ? String(depth) : undefined,
             "data-flash": flash === "ok" ? "ok" : flash === "err" ? "err" : undefined,
-            title: sub.label !== "" ? sub.label : sub.childId,
-            onClick: () => onStepClick({ callId: `subagent-${sub.childId}`, name: sub.label, full: sub.label !== "" ? sub.label : sub.childId, seq: sub.seq }),
+            "data-running": running ? "true" : undefined,
+            title: `${detailParts.join(" · ")}${canSwitch ? ` · ${t("role.switchTitle")}` : ""}`,
+            /* An agent row is an entry point: on the Web it opens that child's
+               overview, just like the roster items in the role bar. */
+            onClick: canSwitch
+              ? () => openSessionOverview(sub.childId)
+              : () => onStepClick({ callId: `subagent-${sub.childId}`, name: sub.label, full: label, seq: sub.seq }),
           },
           h("span", { className: "dsov-todoIcon dsov-agentIcon" }, h(IconAgent, { size: 14 })),
-          h("span", { className: "dsov-memberName" }, sub.label !== "" ? sub.label : sub.childId),
-          sub.mode !== "" ? h("span", { className: "dsov-badge", "data-tone": "quiet" }, sub.mode) : null,
+          h("span", { className: "dsov-memberName" }, shown),
+          modeLabel !== "" ? h("span", { className: "dsov-badge", "data-tone": "quiet" }, modeLabel) : null,
+          /* Nested under the spawning step, the parent's status icon is the one
+             running state; flat and todo rows have no such parent and keep the badge. */
+          running && nested !== true ? h("span", { className: "dsov-badge", "data-tone": "brand" }, t("team.phase.active")) : null,
           h("span", { className: "dsov-time", title: timeTitle(sub.time) }, fmtTime(sub.time))
         );
       };
@@ -5649,6 +5797,29 @@ function FileTypeIcon(props) {
         const titleParts = [];
         if (member.description !== "") titleParts.push(member.description);
         if (MEMBER_PHASE_KEYS[phase]) titleParts.push(t(MEMBER_PHASE_KEYS[phase]));
+        /* Expandable member rows use the same hover swap as todo rows: the agent
+           icon is the affordance, and the chevron only takes its place on hover or
+           while the owned tasks are open. */
+        const leading = expandable
+          ? h(
+              "span",
+              { className: "dsov-todoIconSlot" },
+              memberIcon(member, owned),
+              h(
+                "span",
+                {
+                  className: "dsov-chevron dsov-todoChevron",
+                  "data-open": open ? "true" : "false",
+                  title: t(open ? "progress.collapseTeam" : "progress.expandTeam"),
+                  onClick: (event) => {
+                    event.stopPropagation();
+                    toggleKey(`member:${member.id}`, !open);
+                  },
+                },
+                h(IconChevron, { size: 11 })
+              )
+            )
+          : memberIcon(member, owned);
         return h(
           "div",
           {
@@ -5660,8 +5831,7 @@ function FileTypeIcon(props) {
             title: titleParts.length > 0 ? titleParts.join(" · ") : member.name,
             onClick: expandable ? () => toggleKey(`member:${member.id}`, !open) : undefined,
           },
-          expandable ? h("span", { className: "dsov-chevron", "data-open": open ? "true" : "false" }, h(IconChevron, { size: 11 })) : null,
-          memberIcon(member, owned),
+          leading,
           h("span", { className: "dsov-memberName" }, member.name),
           h("span", { className: "dsov-memberDesc" }, member.description),
           h("span", { className: "dsov-time", title: timeTitle(member.time) }, fmtTime(member.time))
@@ -5686,6 +5856,8 @@ function FileTypeIcon(props) {
         }
       }
       const stepAttachments = new Map();
+      /* the subagent a step spawned: its live state drives the step's status chip */
+      const stepSubagents = new Map();
       if (showSteps && hasTeam) {
         displaySteps.forEach((step, index) => {
           const teamKey = typeof step.teamKey === "string" ? step.teamKey : "";
@@ -5707,7 +5879,8 @@ function FileTypeIcon(props) {
             const sub = subagents.find((candidate) => (candidate.label === teamKey || candidate.childId === teamKey) && !consumedSubs.has(candidate.childId));
             if (sub !== undefined) {
               consumedSubs.add(sub.childId);
-              attached.push({ row: subRow(sub, 1), unfinished: false });
+              stepSubagents.set(stepKeyOf(step, index), sub);
+              attached.push({ row: subRow(sub, 1, true), unfinished: false });
             }
           } else if (step.name === "team_task_create") {
             /* owned tasks nest under their member instead; only unowned tasks attach here */
@@ -5753,9 +5926,11 @@ function FileTypeIcon(props) {
         const command = typeof step.full === "string" ? step.full.trim() : "";
         const rawResult = step.error === true && typeof step.err === "string" && step.err !== "" ? step.err : typeof step.result === "string" ? step.result : "";
         const result = rawResult.trim();
-        if (command === "" && result === "") return null;
+        const purpose = typeof step.purpose === "string" ? step.purpose.trim() : "";
+        if (command === "" && result === "" && purpose === "") return null;
         const duration = typeof step.endTime === "number" && typeof step.time === "number" ? Math.max(0, step.endTime - step.time) : null;
         return {
+          purpose,
           command,
           result,
           error: step.error === true,
@@ -5765,8 +5940,40 @@ function FileTypeIcon(props) {
           skipped: step.resultSkipped === true,
         };
       };
-      /* 审批 is part of the step it gates, not a neighbour: it leads the detail panel
-         so the gate reads before the command it unlocked, and the row carries a chip. */
+      /* Control tools carry no identifying argument: their row reads best from the
+         recorded result (the same wait result/agent count the host chat shows). */
+      const controlOutcomeOf = (step) => {
+        if (step.error === true) return "";
+        if (typeof step.result !== "string" || step.result.trim() === "" || step.resultTruncated === true || step.resultSkipped === true) return "";
+        const text = step.result.trim();
+        if (step.name === "wait_agent") {
+          try {
+            const parsed = JSON.parse(text);
+            if (isRecord(parsed) && typeof parsed.timedOut === "boolean") return t(parsed.timedOut ? "progress.waitTimeout" : "progress.waitEnded");
+          } catch {
+            /* not a JSON result */
+          }
+          return "";
+        }
+        if (step.name === "list_agents") {
+          if (text.startsWith("[") || text.startsWith("{")) {
+            try {
+              const parsed = JSON.parse(text);
+              if (Array.isArray(parsed)) return t("progress.agentCount", { n: parsed.length });
+            } catch {
+              /* not JSON */
+            }
+            return "";
+          }
+          if (text === "(no subagents)") return t("progress.agentCount", { n: 0 });
+          const lines = text.split(/\r?\n/).filter((line) => /^\S+ \[[^\]]+\]/.test(line));
+          return lines.length > 0 ? t("progress.agentCount", { n: lines.length }) : "";
+        }
+        return "";
+      };
+      /* 审批 is part of the step it gates, not a neighbour: after the step's purpose
+         line it leads the detail panel, so the gate reads before the command it
+         unlocked, and the row carries a chip. */
       const approvalToneOf = (child) => {
         if (child.done !== true && child.error !== true) return "warn";
         return /denied|reject|deny/i.test(typeof child.approvalOutcome === "string" ? child.approvalOutcome : "") ? "err" : "ok";
@@ -5826,8 +6033,18 @@ function FileTypeIcon(props) {
         return h(
           "div",
           { className: "dsov-stepBody", key: `${key}-body` },
+          body !== null && body.purpose !== ""
+            ? h(
+                "div",
+                { className: "dsov-stepBodyPurpose" },
+                h("span", { className: "dsov-stepBodyPurposeLabel" }, t("progress.stepPurpose")),
+                h("span", { className: "dsov-stepBodyPurposeText" }, body.purpose)
+              )
+            : null,
           gated,
-          body !== null && body.command !== ""
+          /* A tool whose only label is its description would otherwise print the
+             same sentence twice: once as the purpose and again as the command. */
+          body !== null && body.command !== "" && body.command !== body.purpose
             ? h(
                 "div",
                 { className: "dsov-stepBodySec" },
@@ -5851,11 +6068,15 @@ function FileTypeIcon(props) {
         const stepRunning = step.done !== true;
         const failed = step.error === true;
         const waitingRow = isWaiting === true && stepRunning && !failed;
-        const detail = typeof step.detail === "string" && step.detail !== "" ? step.detail : "";
+        const detail = typeof step.detail === "string" && step.detail !== "" ? step.detail : controlOutcomeOf(step);
         const full = typeof step.full === "string" && step.full !== "" ? step.full : detail !== "" ? detail : typeof step.name === "string" ? step.name : "";
         const flash = stepFlash !== null && isRecord(stepFlash) && stepFlash.key === (typeof step.callId === "string" && step.callId !== "" ? step.callId : `${step.name}|${step.seq}`) ? stepFlash.state : null;
         const attached = stepAttachments.get(key);
         const approvals = approvalChildren.get(key);
+        /* The call that spawned a subagent finishes as soon as the child starts;
+           the child's own live state is what the row can meaningfully report. */
+        const linkedSubagent = stepSubagents.get(key);
+        const subagentActive = linkedSubagent !== undefined && liveSubagentRunning(linkedSubagent.childId);
         const dying = extraProps !== undefined && extraProps["data-exit"] === "true";
         const activeRow =
           dying !== true &&
@@ -5871,9 +6092,11 @@ function FileTypeIcon(props) {
         const gated = !dying && Array.isArray(approvals) && approvals.length > 0;
         const pendingApproval = gated && approvals.some((child) => approvalToneOf(child) === "warn");
         const expandable = (Array.isArray(attached) && attached.length > 0) || body !== null || gated;
-        /* team rows keep their chevron visible; a plain step reveals it on hover only */
-        const persistentChevron = Array.isArray(attached) && attached.length > 0;
         const open = expandable ? overrideOf(`step:${key}`, (Array.isArray(attached) && attached.some((item) => item.unfinished)) || pendingApproval) : false;
+        /* The spawning call is already done, but the row stands for its child:
+           while that child runs, the single running state lives in this status
+           icon. The nested agent row then carries no second running badge. */
+        const rowRunning = stepRunning || (subagentActive && failed !== true);
         const statusIcon =
           step.name === "compact-checkpoint"
             ? h("span", { className: "dsov-todoIcon dsov-compactIcon" }, h(IconCompact, { size: 15 }))
@@ -5890,12 +6113,13 @@ function FileTypeIcon(props) {
               )
             : h(
                 "span",
-                { className: "dsov-todoIcon", "data-status": stepRunning ? "in_progress" : "completed" },
-                h(TodoStatusIcon, { status: stepRunning ? "in_progress" : "completed" })
+                { className: "dsov-todoIcon", "data-status": rowRunning ? "in_progress" : "completed" },
+                h(TodoStatusIcon, { status: rowRunning ? "in_progress" : "completed" })
               );
         /* The expand affordance is the status icon itself: hovering swaps it for a
-           chevron in place, so nothing shifts and no second column appears. Team rows
-           keep their own always-visible chevron ahead of the status icon. */
+           chevron in place, so nothing shifts and no second column appears. Every
+           expandable step behaves this way, including the ones that spawned team
+           members or subagents; the chevron stays visible while the step is open. */
         const swapChevron = h(
           "span",
           { className: "dsov-chevron dsov-stepSwapChevron", "data-open": open ? "true" : "false", "aria-hidden": "true" },
@@ -5903,26 +6127,6 @@ function FileTypeIcon(props) {
         );
         const leading = !expandable
           ? statusIcon
-          : persistentChevron
-          ? h(
-              React.Fragment,
-              { key: "lead" },
-              h(
-                "span",
-                {
-                  className: "dsov-chevron dsov-stepChevron",
-                  key: "chevron",
-                  "data-open": open ? "true" : "false",
-                  title: t(open ? "progress.collapseTeam" : "progress.expandTeam"),
-                  onClick: (event) => {
-                    event.stopPropagation();
-                    toggleKey(`step:${key}`, !open);
-                  },
-                },
-                h(IconChevron, { size: 11 })
-              ),
-              statusIcon
-            )
           : h(
               "span",
               {
@@ -6067,8 +6271,13 @@ function FileTypeIcon(props) {
         liveStep !== null && typeof liveStep.detail === "string" && liveStep.detail !== "" ? liveStep.detail : "";
       const liveFull =
         liveStep !== null && typeof liveStep.full === "string" && liveStep.full !== "" ? liveStep.full : liveDetail;
-      const liveNowText =
-        liveState === "waiting"
+      /* While the parent waits on wait_agent, naming the count of running children
+         says more than the tool name alone; without live children the raw step
+         label stays, exactly as before. */
+      const liveWaitingOnSubagents = liveState !== "waiting" && liveStep !== null && liveStep.name === "wait_agent" && runningSubagents.length > 0;
+      const liveNowText = liveWaitingOnSubagents
+        ? t("progress.waitingSubagents", { n: runningSubagents.length })
+        : liveState === "waiting"
           ? [liveName, liveDetail].filter((part) => part !== "").join(" · ")
           : liveStep !== null
             ? [liveName, liveDetail].filter((part) => part !== "").join(" · ")
@@ -6223,7 +6432,9 @@ function FileTypeIcon(props) {
                     ? item.record.status !== "completed"
                     : item.kind === "member"
                       ? item.record.phase === "provisioning" || item.record.phase === "active" || item.owned.some((task) => task.status !== "completed")
-                      : false
+                      : item.kind === "sub"
+                        ? liveSubagentRunning(item.record.childId)
+                        : false
                 )
               )
             : false;
@@ -6311,20 +6522,120 @@ function FileTypeIcon(props) {
         }
         const rows = [];
         let freshCount = 0;
-        renderSteps.forEach((step, index) => {
-          const key = stepKeyOf(step, index);
-          const fresh = asOfTime === null && !seenSteps.current.keys.has(key);
-          if (fresh) {
-            seenSteps.current.keys.add(key);
-            freshCount += 1;
+        for (const run of groupControlSteps(renderSteps)) {
+          const items = run.steps.map((step, offset) => {
+            const index = run.start + offset;
+            return { step, index, key: stepKeyOf(step, index) };
+          });
+          let fresh = false;
+          if (asOfTime === null) {
+            /* A growing run animates only when its first row is new; a newly
+               appended poll updates the same row in place instead of replaying
+               its entrance on every long wait loop. */
+            fresh = !seenSteps.current.keys.has(items[0].key);
+            for (const item of items) {
+              if (!seenSteps.current.keys.has(item.key)) seenSteps.current.keys.add(item.key);
+            }
           }
-          if (step.name === "approval") {
-            /* an approval whose tool call fell outside the window still needs a row */
-            rows.push(approvalChildRow(step, key, step.done !== true && step.error !== true));
-            return;
+          if (fresh) freshCount += 1;
+          const enterProps = fresh ? { "data-enter": "true", style: { animationDelay: `${(freshCount - 1) * 45}ms` } } : undefined;
+          if (items.length === 1) {
+            const { step, key, index } = items[0];
+            if (step.name === "approval") {
+              /* an approval whose tool call fell outside the window still needs a row */
+              rows.push(approvalChildRow(step, key, step.done !== true && step.error !== true));
+              continue;
+            }
+            pushStepRow(rows, step, key, enterProps, index === waitingIndex);
+            continue;
           }
-          pushStepRow(rows, step, key, fresh ? { "data-enter": "true", style: { animationDelay: `${(freshCount - 1) * 45}ms` } } : undefined, index === waitingIndex);
-        });
+          /* A consecutive polling/listing run reads as one row; its individual
+             calls stay one click away through the shared expand affordance. */
+          const groupId = `control-${items[0].key}`;
+          const toggleName = `control:${items[0].key}`;
+          const open = overrideOf(toggleName, false);
+          const waitCount = items.filter((item) => item.step.name === "wait_agent").length;
+          const listCount = items.length - waitCount;
+          const primary = waitCount > 0 ? t("progress.waitingAgents") : t("progress.listingAgents");
+          const detail = waitCount > 0 && listCount > 0
+            ? `×${waitCount} · ${t("progress.listingAgents")} ×${listCount}`
+            : `×${items.length}`;
+          const groupRunning = items.some((item) => item.step.done !== true);
+          const groupFailed = items.some((item) => item.step.error === true);
+          const waitingInGroup = waitingIndex >= run.start && waitingIndex < run.start + items.length;
+          const groupWaiting = !open && waitingInGroup;
+          const groupActive =
+            !open &&
+            liveRunning === true &&
+            liveState !== "waiting" &&
+            liveStep !== null &&
+            items.some((item) => stepIdentityOf(item.step) === stepIdentityOf(liveStep));
+          const groupHit = !open && doneHits !== null && isRecord(doneHits) && items.some((item) => doneHits[item.key] === true);
+          const last = items[items.length - 1].step;
+          const stamp = typeof last.endTime === "number" ? last.endTime : last.time;
+          const statusIcon = groupWaiting
+            ? h(
+                "span",
+                { className: "dsov-todoIcon", "data-status": "waiting" },
+                h(
+                  "svg",
+                  { width: 15, height: 15, viewBox: "0 0 15 15", fill: "none", "aria-hidden": "true" },
+                  h("circle", { cx: 7.5, cy: 7.5, r: 6, stroke: "currentColor", strokeWidth: 1.3, opacity: 0.45 }),
+                  h("circle", { cx: 7.5, cy: 7.5, r: 2.4, fill: "currentColor", className: "dsov-todoPulse" })
+                )
+              )
+            : h(
+                "span",
+                { className: "dsov-todoIcon", "data-status": groupRunning ? "in_progress" : "completed" },
+                h(TodoStatusIcon, { status: groupRunning ? "in_progress" : "completed" })
+              );
+          const swapChevron = h(
+            "span",
+            { className: "dsov-chevron dsov-stepSwapChevron", "data-open": open ? "true" : "false", "aria-hidden": "true" },
+            h(IconChevron, { size: 12 })
+          );
+          rows.push(
+            h(
+              "div",
+              {
+                className: "dsov-step dsov-stepGroup",
+                key: groupId,
+                "data-error": groupFailed ? "true" : "false",
+                "data-waiting": groupWaiting ? "true" : "false",
+                "data-active": groupActive ? "true" : undefined,
+                "data-hit": groupHit ? "true" : undefined,
+                "data-group": "true",
+                title: t(open ? "progress.collapseCalls" : "progress.expandCalls"),
+                ...(enterProps === undefined ? {} : enterProps),
+                onClick: () => toggleKey(toggleName, !open),
+              },
+              h(
+                "span",
+                {
+                  className: "dsov-stepIconSwap",
+                  key: "swap",
+                  "data-open": open ? "true" : "false",
+                  title: t(open ? "progress.collapseCalls" : "progress.expandCalls"),
+                  onClick: (event) => {
+                    event.stopPropagation();
+                    toggleKey(toggleName, !open);
+                  },
+                },
+                statusIcon,
+                swapChevron
+              ),
+              h("span", { className: "dsov-stepName" }, primary),
+              h("span", { className: "dsov-stepDetail" }, detail),
+              h("span", { className: "dsov-time", title: timeTitle(stamp) }, fmtTime(stamp))
+            )
+          );
+          if (!open) continue;
+          const memberRows = [];
+          for (const item of items) {
+            pushStepRow(memberRows, item.step, item.key, undefined, item.index === waitingIndex);
+          }
+          rows.push(h("div", { className: "dsov-stepGroupBody", key: `${groupId}-rows` }, memberRows));
+        }
         if (ghost !== null && isRecord(ghost) && !stepsOpen) {
           pushStepRow(rows, ghost, `ghost-${ghost.callId}`, { "data-exit": "true" }, false);
         }
@@ -7046,9 +7357,24 @@ function FileTypeIcon(props) {
       return rows;
     }
 
+    /**
+     * Whether a press belongs to the pill that anchors the popover or to the
+     * popover panel itself. The panel is portaled to the body, so the toolbar
+     * wrapper around the pill is not its parent: the panel ref must be checked
+     * directly, otherwise every press inside it counts as an outside dismissal
+     * and the failure details can never be selected or copied.
+     */
+    function popoverPressStays(anchor, panel, target) {
+      if (panel && typeof panel.contains === "function" && panel.contains(target)) return true;
+      if (anchor && typeof anchor.contains === "function" && anchor.contains(target)) return true;
+      return false;
+    }
+
     /** One fixed-position popover anchored under a pill. The toolbar wrappers clip
         absolutely positioned children, so this anchors to the viewport, follows its
-        pill while the chat auto-scrolls, and closes on outside pointerdown/Escape. */
+        pill while the chat auto-scrolls, and closes on an outside press/Escape.
+        A press inside the floating panel itself never dismisses it, so the failure
+        details can be read and their text selected or copied. */
     function useAnchoredPopover(heightGuess) {
       const [open, setOpen] = React.useState(false);
       const [pos, setPos] = React.useState(null);
@@ -7080,7 +7406,11 @@ function FileTypeIcon(props) {
           return undefined;
         }
         const onDown = (event) => {
-          if (popRef.current && !popRef.current.contains(event.target)) close();
+          /* The panel is portaled to the body, so it must be matched by the ref on
+             the panel itself — never by the toolbar wrapper that owns the pill.
+             Pressing the pill belongs to its onClick toggle, not to dismissal. */
+          if (popoverPressStays(anchorRef.current, popRef.current, event.target)) return;
+          close();
         };
         const onKey = (event) => {
           if (event.key === "Escape") close();
@@ -7090,7 +7420,11 @@ function FileTypeIcon(props) {
            while a turn was running. Reposition, and only close once the pill itself
            left the viewport (or unmounted). */
         let frame = 0;
-        const follow = () => {
+        const follow = (event) => {
+          /* The panel scrolls on its own; only the page moving under the pill
+             changes the anchor position, so an inner scroll must not re-place
+             (and re-render) the panel while its text is being selected. */
+          if (event !== undefined && event.type === "scroll" && popRef.current !== null && popRef.current.contains(event.target)) return;
           if (frame !== 0) return;
           if (typeof requestAnimationFrame !== "function") {
             if (!place()) close();
@@ -7170,7 +7504,7 @@ function FileTypeIcon(props) {
         errors > 0
           ? h(
               "span",
-              { className: "dsov-statWrap", key: "errors", ref: err.popRef },
+              { className: "dsov-statWrap", key: "errors" },
               h(
                 "button",
                 {
@@ -7178,6 +7512,8 @@ function FileTypeIcon(props) {
                   className: "dsov-stat dsov-statBtn",
                   "data-tone": "err",
                   "data-active": err.open ? "true" : undefined,
+                  "aria-haspopup": "dialog",
+                  "aria-expanded": err.open ? "true" : "false",
                   ref: err.anchorRef,
                   disabled: failed.length === 0,
                   title: failed.length > 0 ? t("stats.errors.popTitle") : t("stats.errors.title"),
@@ -7199,12 +7535,12 @@ function FileTypeIcon(props) {
                 ? renderOverlay(
                     h(
                     "div",
-                    { className: "dsov-errPop", style: { top: `${err.pos.top}px`, right: `${err.pos.right}px` } },
+                    { className: "dsov-errPop", ref: err.popRef, role: "dialog", "aria-label": t("stats.errors.list", { n: failed.length }), style: { top: `${err.pos.top}px`, right: `${err.pos.right}px` } },
                     h(
                       "div",
                       { className: "dsov-errPopHead" },
                       h("span", null, t("stats.errors.list", { n: failed.length }), errors > failed.length ? h("span", { className: "dsov-errPopHint" }, t("stats.errors.truncated")) : null),
-                      h("button", { type: "button", className: "dsov-errPopClose", title: t("stats.errors.close"), onClick: err.close }, "\u00d7")
+                      h("button", { type: "button", className: "dsov-errPopClose", "aria-label": t("stats.errors.close"), title: t("stats.errors.close"), onClick: err.close }, "\u00d7")
                     ),
                     ...failed
                       .slice()
@@ -7235,7 +7571,7 @@ function FileTypeIcon(props) {
         detail !== null && isRecord(detail)
           ? h(
               "span",
-              { className: "dsov-statWrap", key: "more", ref: more.popRef },
+              { className: "dsov-statWrap", key: "more" },
               h(
                 "button",
                 {
@@ -7262,13 +7598,13 @@ function FileTypeIcon(props) {
                 ? renderOverlay(
                     h(
                     "div",
-                    { className: "dsov-morePop", style: { top: `${more.pos.top}px`, right: `${more.pos.right}px` }, role: "dialog", "aria-label": moreHead },
+                    { className: "dsov-morePop", ref: more.popRef, style: { top: `${more.pos.top}px`, right: `${more.pos.right}px` }, role: "dialog", "aria-label": moreHead },
                     h(
                       "div",
                       { className: "dsov-moreHead" },
                       h("span", { className: "dsov-moreTitle" }, moreHead),
                       h("span", { className: "dsov-moreSub" }, detail.scope === "all" ? t("stats.more.allTurns") : t("stats.more.turn", { n: detail.turn })),
-                      h("button", { type: "button", className: "dsov-errPopClose", title: t("stats.more.close"), onClick: more.close }, "\u00d7")
+                      h("button", { type: "button", className: "dsov-errPopClose", "aria-label": t("stats.more.close"), title: t("stats.more.close"), onClick: more.close }, "\u00d7")
                     ),
                     h("div", { className: "dsov-moreRule" }),
                     ...turnDetailRows(detail, t).map((row) =>
@@ -8822,6 +9158,7 @@ function FileTypeIcon(props) {
 .dsov-step[data-flash=ok]{background:color-mix(in srgb,var(--dsw-alias-state-success-primary,#34c759) 12%,transparent)}
 .dsov-step[data-flash=err]{background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#ff453a) 12%,transparent)}
 .dsov-stepName{flex:none;font-weight:500}
+.dsov-stepGroupBody{display:flex;flex-direction:column;gap:3px;margin:0 0 3px 21px;padding-left:8px;border-left:1px solid var(--dsw-alias-border-l2)}
 .dsov-stepDetail{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:var(--dsw-alias-label-secondary);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 .dsov-step .dsov-time{flex:none;margin-left:auto}
 .dsov-step[data-error=true] .dsov-stepName{color:var(--dsw-alias-state-error-primary,#ff453a)}
@@ -8831,6 +9168,7 @@ function FileTypeIcon(props) {
 .dsov-step[data-waiting=true] .dsov-todoIcon[data-status=waiting]{color:var(--dsw-alias-state-warn-primary,#ff9f0a)}
 .dsov-agentIcon{color:var(--dsw-alias-brand-primary)}
 .dsov-memberName{flex:none;font-weight:500}
+.dsov-subagent .dsov-memberName{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dsov-memberDesc{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--dsw-alias-label-secondary)}
 .dsov-todo .dsov-chevron{margin-top:4px}
 .dsov-todoIcon[data-status=failed]{color:var(--dsw-alias-state-error-primary)}
@@ -8840,8 +9178,6 @@ function FileTypeIcon(props) {
 .dsov-todo[data-depth]::before{content:"";position:absolute;left:-15px;top:-4px;bottom:50%;width:9px;border-left:1px solid var(--dsw-alias-border-l2);border-bottom:1px solid var(--dsw-alias-border-l2);border-bottom-left-radius:6px}
 .dsov-member[data-expandable=false]{cursor:default}
 .dsov-member[data-expandable=false]:hover{background:transparent}
-.dsov-stepChevron{flex:none;margin-right:-2px;position:relative}
-.dsov-stepChevron::after{content:"";position:absolute;inset:-5px -4px}
 .dsov-stepIconSwap{position:relative;flex:none;display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;cursor:pointer;border-radius:5px}
 .dsov-stepIconSwap::after{content:"";position:absolute;inset:-4px}
 .dsov-stepIconSwap>.dsov-todoIcon{transition:opacity .12s ease}
@@ -8853,6 +9189,9 @@ function FileTypeIcon(props) {
 .dsov-stepBody{display:flex;flex-direction:column;gap:6px;margin:1px 6px 5px 21px;padding:7px 9px;border-radius:9px;background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1)}
 .dsov-stepBodySec{display:flex;flex-direction:column;gap:2px;min-width:0}
 .dsov-stepBodyLabel{font-size:10px;line-height:14px;letter-spacing:.02em;color:var(--dsw-alias-label-tertiary)}
+.dsov-stepBodyPurpose{display:flex;align-items:baseline;gap:6px;padding:4px 7px;border-radius:6px;background:color-mix(in srgb,var(--dsw-alias-brand-primary) 7%,transparent);font-size:11px;line-height:1.5}
+.dsov-stepBodyPurposeLabel{flex:none;font-size:10px;line-height:14px;letter-spacing:.02em;font-weight:600;color:var(--dsw-alias-brand-primary)}
+.dsov-stepBodyPurposeText{min-width:0;font-weight:500;color:var(--dsw-alias-label-primary);white-space:pre-wrap;overflow-wrap:anywhere}
 .dsov-stepBodyText{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;line-height:1.5;color:var(--dsw-alias-label-primary);white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;max-height:168px;overflow-y:auto;overflow-x:hidden}
 .dsov-stepBodyErr{color:var(--dsw-alias-state-error-primary,#ff453a)}
 .dsov-stepBodyMeta{font-size:10px;line-height:14px;color:var(--dsw-alias-label-tertiary)}
@@ -9013,7 +9352,7 @@ html[data-dsov-quicknav="off"] nav:has(button[data-index][aria-label]),html[data
 .dsov-statWrap{position:relative;display:inline-flex}
 .dsov-statBtn[disabled]{cursor:default}
 .dsov-overlayHost{position:fixed;top:0;left:0;width:0;height:0;z-index:80;pointer-events:none}
-.dsov-errPop{position:fixed;z-index:80;pointer-events:auto;width:min(360px,78vw);max-height:280px;overflow-y:auto;padding:4px;border-radius:8px;background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);box-shadow:0 8px 22px rgba(0,0,0,.20)}
+.dsov-errPop{position:fixed;z-index:80;pointer-events:auto;width:min(360px,78vw);max-height:280px;overflow-y:auto;padding:4px;border-radius:8px;background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);box-shadow:0 8px 22px rgba(0,0,0,.20);user-select:text}
 .dsov-errPopHead{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:2px 4px 4px;font-size:11px;color:var(--dsw-alias-label-secondary)}
 .dsov-errPopHint{margin-left:6px;font-size:10px;color:var(--dsw-alias-label-tertiary)}
 .dsov-errPopClose{border:0;background:none;cursor:pointer;color:var(--dsw-alias-label-secondary);font-size:13px;line-height:1;padding:2px 5px;border-radius:4px}
@@ -9028,7 +9367,7 @@ html[data-dsov-quicknav="off"] nav:has(button[data-index][aria-label]),html[data
 .dsov-moreBtn{display:inline-flex;align-items:center;gap:3px}
 .dsov-moreChevron{flex:none;opacity:.7;transition:transform .15s ease}
 .dsov-moreBtn[data-active=true] .dsov-moreChevron{transform:rotate(180deg)}
-.dsov-morePop{position:fixed;z-index:80;pointer-events:auto;width:min(300px,82vw);max-height:min(72vh,430px);overflow-y:auto;padding:7px 9px 8px;border-radius:10px;background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);box-shadow:0 8px 22px rgba(0,0,0,.20);color:var(--dsw-alias-label-primary);font-size:11.5px;line-height:1.5}
+.dsov-morePop{position:fixed;z-index:80;pointer-events:auto;width:min(300px,82vw);max-height:min(72vh,430px);overflow-y:auto;padding:7px 9px 8px;border-radius:10px;background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);box-shadow:0 8px 22px rgba(0,0,0,.20);color:var(--dsw-alias-label-primary);font-size:11.5px;line-height:1.5;user-select:text}
 .dsov-moreHead{display:flex;align-items:center;gap:8px;padding:1px 1px 3px}
 .dsov-moreTitle{flex:none;font-weight:600;font-size:12px;color:var(--dsw-alias-label-primary)}
 .dsov-moreSub{flex:1 1 auto;min-width:0;color:var(--dsw-alias-label-tertiary);font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -10693,7 +11032,10 @@ html[data-dsov-quicknav="off"] nav:has(button[data-index][aria-label]),html[data
       refDisplayType,
       stepDetail,
       stepFull,
+      stepPurpose,
+      groupControlSteps,
       teamStepKey,
+      popoverPressStays,
       formatDuration,
       formatDurationPrecise,
       formatTokensCompact,
