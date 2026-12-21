@@ -354,6 +354,19 @@ function apply(ctx, config) {
       name: "__DSH_CONVERSATION_OVERVIEW_CONFIG__",
       value: config,
     });
+    /* The manual-update steps name the profile this process serves, when the Host knows it. */
+    try {
+      const profile = typeof ctx.get === "function" ? ctx.get("profileContext") : undefined;
+      if (profile !== undefined && profile !== null && typeof profile.name === "string" && profile.name !== "") {
+        table.push({
+          kind: "global",
+          name: "__DSH_CONVERSATION_OVERVIEW_PROFILE__",
+          value: profile.name,
+        });
+      }
+    } catch {
+      /* a Host without profileContext still gets the client's default profile name */
+    }
   });
   const connection = ctx.connection;
   if (connection && connection.fetch && typeof connection.fetch.register === "function") {

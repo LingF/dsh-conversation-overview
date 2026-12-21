@@ -1,6 +1,6 @@
 {
   "name": "dsh-conversation-overview",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "type": "module",
   "description": "An Overview tab for DeepSeek Harness: folds a session into progress, artifacts, and references.",
   "keywords": [
@@ -57,6 +57,7 @@
       "immediately": true,
       "inject": [
         "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-api-remotes",
         "@deepseek-ai/dsh-api-session-controller",
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-sidebar-right",

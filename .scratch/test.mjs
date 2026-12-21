@@ -22,6 +22,10 @@ const bodyKey = (name) => `${PLUGIN_ID}/${name}`;
 const configSource = readFileSync(new URL("../index.js", import.meta.url), "utf8");
 const VIKING_ACCOUNT_DEFAULT = (/vikingAccount: z\.string\(\)\.default\("([^"]*)"\)/.exec(configSource) || [])[1] ?? "";
 const VIKING_USER_DEFAULT = (/vikingUser: z\.string\(\)\.default\("([^"]*)"\)/.exec(configSource) || [])[1] ?? "";
+/* self update reads the running version when the Host's version list names none */
+const packageVersion = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+const clientVersion = (/const PLUGIN_VERSION = "([^"]+)"/.exec(clientSource) || [])[1];
+assert.equal(clientVersion, packageVersion, "the bundle's version tag follows package.json");
 
 /* ---- stub environment -------------------------------------------------- */
 let captured = null;
@@ -237,6 +241,23 @@ assert.ok(settingsPage, "settings page registered");
 assert.equal(settingsPage.options.id, "conversation-overview");
 assert.equal(settingsPage.options.label(), "settings.nav");
 assert.equal(typeof settingsPage.Component, "function");
+/* self update surfaces: the detail-page badge plus our own head action */
+const badge = findReg(both, "plugins.detail.badge");
+assert.ok(badge, "new-version badge registered");
+assert.equal(badge.options.id, "dsov-new-version");
+assert.equal(badge.options.order, 100);
+assert.equal(badge.options.locale, "conversationOverview", "badge reads the plugin dictionary");
+assert.equal(typeof badge.Component, "function");
+const detailAction = findReg(both, "plugins.detail.actions");
+assert.ok(detailAction, "self-update detail action registered");
+assert.equal(detailAction.options.id, "dsov-self-update");
+assert.equal(detailAction.options.order, 90);
+assert.equal(detailAction.options.locale, "conversationOverview", "detail action reads the plugin dictionary");
+assert.equal(typeof detailAction.Component, "function");
+assert.notEqual(detailAction.Component, badge.Component, "badge and update action are distinct components");
+/* the registrations above are additive: the older surfaces still resolve */
+assert.ok(findReg(both, "conversation.view"), "conversation view still registered beside the detail slots");
+assert.ok(findReg(both, "plugins.row.config"), "settings form still registered beside the detail slots");
 /* quick nav attribute lifecycle */
 assert.equal(both.docStub.documentElement.dataset.dsovQuicknav, "on", "quick nav forced on by default");
 both.instance._test.setOverlayConfig({ quickNav: false });
@@ -309,6 +330,306 @@ assert.equal(T.normalizeConfig({ stepAnchors: true }).stepAnchors, true, "stepAn
 assert.ok(T.compareVersions("v1.2.0", "1.1.0") > 0, "newer release detected");
 assert.equal(T.compareVersions("1.1.0", "v1.1.0"), 0, "same version equal");
 assert.ok(T.compareVersions("1.0.9", "1.1.0") < 0, "older release not flagged");
+
+/* ---- 2b. 自更新：详情动作主体识别、候选版本、检查/执行、手动命令、弹窗渲染 ---- */
+/* The detail-slot registrations are asserted in scenario A; this block covers the
+   pure decisions and the dialog, all through the `_test` surface. */
+{
+  /* -- 2: which plugin detail pages are ours -- */
+  assert.equal(T.isOverviewSubject({ kind: "bundle", pkg: { name: "dsh-conversation-overview" } }), true, "our bundle page is ours");
+  assert.equal(T.isOverviewSubject({ kind: "bundle", pkg: { name: "dsh-image-workbench" } }), false, "another bundle page is not");
+  assert.equal(T.isOverviewSubject({ kind: "bundle", pkg: { name: "" } }), false, "nameless bundle page is not ours");
+  assert.equal(T.isOverviewSubject({ kind: "bundle", pkg: {} }), false, "bundle page without a name is not ours");
+  assert.equal(T.isOverviewSubject({ kind: "bundle" }), false, "bundle page without a pkg is not ours");
+  assert.equal(T.isOverviewSubject({ kind: "item", id: bodyKey("overview") }), true, "item id still recognized");
+  assert.equal(T.isOverviewSubject({ kind: "item", id: "dsh-image-workbench/overview" }), false, "foreign item ignored");
+  assert.equal(T.isOverviewSubject({ kind: "row", row: { rowId: "dsh-conversation-overview#conversation-overview" } }), true, "row id still recognized");
+  assert.equal(T.isOverviewSubject({ kind: "row", pkg: { name: "dsh-conversation-overview" } }), true, "row package still recognized");
+  assert.equal(T.isOverviewSubject({ kind: "row", row: { rowId: "x" }, pkg: { name: "y" } }), false, "foreign row ignored");
+  assert.equal(T.isOverviewSubject({ kind: "row" }), false, "row without identity is not ours");
+
+  /* -- 3: the candidate DSH itself would offer -- */
+  const listed = (versions) => ({ status: "listed", installed: "1.9.0", registry: "npm", versions });
+  assert.equal(T.updateCandidateOf(null), null, "no list -> no candidate");
+  assert.equal(T.updateCandidateOf({ status: "refused", reason: "not-in-registry" }), null, "refused list -> no candidate");
+  assert.equal(T.updateCandidateOf({ status: "listed" }), null, "listed list without a versions array -> no candidate");
+  assert.equal(T.updateCandidateOf({ status: "listed", versions: [] }), null, "empty version list -> no candidate");
+  assert.equal(T.updateCandidateOf({ status: "listed", versions: "2.0.0" }), null, "non-array versions -> no candidate");
+  const mixed = listed([
+    { version: "0.9.0" },
+    null,
+    "2.0.0",
+    { version: "1.0.0", bundle: false },
+    { version: "1.1.0", bundle: true, incompatible: "needs a newer dsh" },
+    { version: "1.2.0", bundle: true, deprecated: "broken release" },
+    { version: "1.3.0", bundle: true, prerelease: true },
+    { version: "1.4.0", bundle: true },
+    { version: "1.5.0", bundle: true },
+  ]);
+  const chosen = T.updateCandidateOf(mixed);
+  assert.equal(chosen.version, "1.4.0", "first installable entry wins, not the newest");
+  assert.equal(T.updateCandidateOf(listed([{ version: "2.0.0", bundle: true, incompatible: null }])).version, "2.0.0", "a null incompatibility marker does not disqualify");
+  assert.equal(T.updateCandidateOf(listed([{ version: "2.1.0", bundle: true, prerelease: false }])).version, "2.1.0", "prerelease=false is installable");
+
+  /* -- 4: inspectSelfUpdate over a fake remote.pluginManager -- */
+  const savedProfile = globalThis.__DSH_CONVERSATION_OVERVIEW_PROFILE__;
+  const selfBundle = (extra) => ({ name: "dsh-conversation-overview", version: "1.9.0", ...extra });
+  const mountManager = (remote) =>
+    T.mountPluginManagerRemote({
+      inject: (_deps, callback) => {
+        callback({ remote: { pluginManager: remote } });
+        return Promise.resolve();
+      },
+    });
+  const managerWith = (overrides) => ({
+    listBundles: async () => ({ ok: true, value: [selfBundle({ update: "registry", source: "registry:npm" })] }),
+    listVersions: async () => ({ ok: true, value: listed([{ version: "2.0.0", bundle: true }]) }),
+    updateBundle: async () => ({ ok: true, value: { result: { application: "applied", version: "2.0.0" } } }),
+    ...overrides,
+  });
+  T.__setRuntime({ t: (key) => key, ctx: null }); // translate() falls back to the key, so assertions stay literal
+
+  const versionCalls = [];
+  mountManager(
+    managerWith({
+      listVersions: async (...args) => {
+        versionCalls.push(args);
+        return { ok: true, value: listed([{ version: "2.0.0", bundle: true }]) };
+      },
+    })
+  );
+  assert.deepEqual(
+    await T.inspectSelfUpdate(),
+    { phase: "confirm", current: "1.9.0", target: "2.0.0", registry: "npm" },
+    "registry bundle with a listed candidate asks to confirm"
+  );
+  assert.deepEqual(versionCalls[0], ["dsh-conversation-overview", {}], "the version list is read for this package");
+
+  mountManager(managerWith({ listVersions: async () => ({ ok: true, value: listed([{ version: "1.9.1", bundle: true, prerelease: true }]) }) }));
+  assert.deepEqual(
+    await T.inspectSelfUpdate(),
+    { phase: "current", version: "1.9.0" },
+    "registry bundle with no installable candidate is already current"
+  );
+
+  mountManager(managerWith({ listVersions: async () => ({ ok: true, value: { status: "listed", installed: "1.9.0", versions: [{ version: "2.0.0", bundle: true }] } }) }));
+  assert.deepEqual(
+    await T.inspectSelfUpdate(),
+    { phase: "confirm", current: "1.9.0", target: "2.0.0", registry: null },
+    "a list naming no registry leaves the registry null"
+  );
+
+  mountManager(managerWith({ listBundles: async () => ({ ok: true, value: [selfBundle({ source: "link:/Users/z/dsh-conversation-overview" })] }) }));
+  assert.deepEqual(await T.inspectSelfUpdate(), { phase: "manual", reason: "link" }, "link installs are manual");
+
+  mountManager(managerWith({ listBundles: async () => ({ ok: true, value: [selfBundle({ update: "git", source: "git:https://github.com/LingF/dsh-conversation-overview" })] }) }));
+  assert.deepEqual(await T.inspectSelfUpdate(), { phase: "manual", reason: "git" }, "git installs are manual");
+
+  /* a Host too old to list versions degrades to the manual path */
+  mountManager({ listBundles: async () => ({ ok: true, value: [selfBundle({ update: "registry", source: "registry:npm" })] }) });
+  assert.deepEqual(await T.inspectSelfUpdate(), { phase: "manual", reason: "unavailable" }, "registry without a version listing is manual");
+
+  mountManager(managerWith({ listVersions: async () => ({ ok: true, value: { status: "refused", reason: "not-in-registry" } }) }));
+  assert.deepEqual(
+    await T.inspectSelfUpdate(),
+    { phase: "manual", reason: "refused", detail: "not-in-registry" },
+    "a refused version list is manual and keeps the host reason"
+  );
+
+  mountManager(managerWith({ listVersions: async () => ({ ok: true, value: { status: "refused", reason: 42 } }) }));
+  assert.deepEqual(await T.inspectSelfUpdate(), { phase: "manual", reason: "refused", detail: "" }, "a non-string refusal reason reads as empty");
+
+  mountManager(managerWith({ listBundles: async () => ({ ok: true, value: [{ name: "dsh-image-workbench" }] }) }));
+  assert.deepEqual(await T.inspectSelfUpdate(), { phase: "manual", reason: "missing" }, "a bundle list without ours is manual");
+
+  mountManager(managerWith({ listBundles: async () => ({ ok: false, error: { message: "denied by host" } }) }));
+  assert.deepEqual(await T.inspectSelfUpdate(), { phase: "error", message: "denied by host", manual: false }, "a refused bundle list is an error without manual steps");
+
+  mountManager(managerWith({ listBundles: async () => { throw new Error("host offline"); } }));
+  assert.deepEqual(await T.inspectSelfUpdate(), { phase: "error", message: "host offline", manual: false }, "a throwing bundle list is an error without manual steps");
+
+  T.mountPluginManagerRemote({ inject: (_deps, callback) => { callback({}); return Promise.resolve(); } });
+  assert.deepEqual(await T.inspectSelfUpdate(), { phase: "manual", reason: "unavailable" }, "no plugin-manager namespace is manual");
+  T.mountPluginManagerRemote({}); // a ctx without inject cannot mount the namespace either
+  assert.deepEqual(await T.inspectSelfUpdate(), { phase: "manual", reason: "unavailable" }, "a ctx without inject stays manual");
+  T.mountPluginManagerRemote(null);
+  assert.deepEqual(await T.inspectSelfUpdate(), { phase: "manual", reason: "unavailable" }, "a null ctx stays manual");
+
+  /* -- 5: runSelfUpdate maps the host's outcome -- */
+  const updateCalls = [];
+  mountManager(
+    managerWith({
+      updateBundle: async (...args) => {
+        updateCalls.push(args);
+        return { ok: true, value: { result: { application: "applied", version: "2.0.0" } } };
+      },
+    })
+  );
+  assert.deepEqual(
+    await T.runSelfUpdate({ phase: "confirm", current: "1.9.0", target: "2.0.0", registry: "npm" }),
+    { phase: "done", target: "2.0.0", application: "applied", version: "2.0.0" },
+    "an applied update finishes"
+  );
+  assert.deepEqual(updateCalls[0], ["dsh-conversation-overview", "2.0.0", { registry: "npm" }], "the registry travels with the update call");
+
+  mountManager(
+    managerWith({
+      updateBundle: async (...args) => {
+        updateCalls.push(args);
+        return { ok: true, value: { result: { application: "restart-required" } } };
+      },
+    })
+  );
+  assert.deepEqual(
+    await T.runSelfUpdate({ phase: "confirm", current: "1.9.0", target: "2.0.0", registry: null }),
+    { phase: "done", target: "2.0.0", application: "restart-required", version: "2.0.0" },
+    "restart-required finishes and falls back to the target as the installed version"
+  );
+  assert.deepEqual(updateCalls.at(-1), ["dsh-conversation-overview", "2.0.0", {}], "no registry key when the list named none");
+
+  mountManager(managerWith({ updateBundle: async () => ({ ok: true, value: { result: { application: "failed", error: "npm E403" } } }) }));
+  assert.deepEqual(
+    await T.runSelfUpdate({ phase: "confirm", target: "2.0.0", registry: "npm" }),
+    { phase: "error", message: "npm E403", manual: true },
+    "a failed application reports the host error with manual steps"
+  );
+
+  mountManager(managerWith({ updateBundle: async () => ({ ok: true, value: { result: { application: "ignored" } } }) }));
+  assert.deepEqual(
+    await T.runSelfUpdate({ phase: "confirm", target: "2.0.0", registry: null }),
+    { phase: "error", message: "update.failed", manual: true },
+    "an unknown application is an error with the dictionary fallback"
+  );
+
+  mountManager(managerWith({ updateBundle: async () => ({ ok: false, error: { message: "denied by host" } }) }));
+  assert.deepEqual(
+    await T.runSelfUpdate({ phase: "confirm", target: "2.0.0", registry: null }),
+    { phase: "error", message: "denied by host", manual: true },
+    "a refused update reports the host error"
+  );
+
+  mountManager(managerWith({ updateBundle: async () => { throw new Error("offline"); } }));
+  assert.deepEqual(
+    await T.runSelfUpdate({ phase: "confirm", target: "2.0.0", registry: null }),
+    { phase: "error", message: "offline", manual: true },
+    "a throwing update is an error with manual steps"
+  );
+
+  T.mountPluginManagerRemote({});
+  assert.deepEqual(
+    await T.runSelfUpdate({ phase: "confirm", target: "2.0.0", registry: null }),
+    { phase: "error", message: "update.unavailable", manual: true },
+    "no plugin-manager namespace cannot update online"
+  );
+  mountManager({}); // a namespace without updateBundle is just as unusable
+  assert.deepEqual(
+    await T.runSelfUpdate({ phase: "confirm", target: "2.0.0", registry: null }),
+    { phase: "error", message: "update.unavailable", manual: true },
+    "a plugin manager without updateBundle cannot update online"
+  );
+  T.mountPluginManagerRemote(null);
+
+  /* -- 6: manual commands follow the profile the Host injects -- */
+  try {
+    delete globalThis.__DSH_CONVERSATION_OVERVIEW_PROFILE__;
+    assert.equal(T.selfUpdateProfile(), "web", "manual steps default to the web profile");
+    assert.equal(T.SELF_UPDATE_MANUAL_COMMANDS, T.selfUpdateManualCommands, "the legacy alias points at the same builder");
+    assert.equal(
+      T.selfUpdateManualCommands(),
+      ["dsh plugin --profile web remove dsh-conversation-overview", "dsh plugin --profile web add dsh-conversation-overview@latest"].join("\n"),
+      "both manual commands name the fallback profile"
+    );
+    globalThis.__DSH_CONVERSATION_OVERVIEW_PROFILE__ = "web-rel";
+    assert.equal(T.selfUpdateProfile(), "web-rel", "the Host-injected profile wins");
+    assert.equal(
+      T.selfUpdateManualCommands(),
+      ["dsh plugin --profile web-rel remove dsh-conversation-overview", "dsh plugin --profile web-rel add dsh-conversation-overview@latest"].join("\n"),
+      "manual commands follow the injected profile"
+    );
+    globalThis.__DSH_CONVERSATION_OVERVIEW_PROFILE__ = "  ";
+    assert.equal(T.selfUpdateProfile(), "web", "a blank injection falls back");
+    globalThis.__DSH_CONVERSATION_OVERVIEW_PROFILE__ = 42;
+    assert.equal(T.selfUpdateProfile(), "web", "a non-string injection falls back");
+  } finally {
+    if (savedProfile === undefined) delete globalThis.__DSH_CONVERSATION_OVERVIEW_PROFILE__;
+    else globalThis.__DSH_CONVERSATION_OVERVIEW_PROFILE__ = savedProfile;
+  }
+
+  /* -- 7: SelfUpdateDialog per phase; `t` keeps its params so the assertions read them -- */
+  const dialogT = (key, params) =>
+    params === undefined ? key : `${key}(${Object.keys(params).map((name) => `${name}=${params[name]}`).join(",")})`;
+  const dialogText = (node) => {
+    if (node === null || node === undefined) return "";
+    if (typeof node === "string" || typeof node === "number") return String(node);
+    if (Array.isArray(node)) return node.map(dialogText).join("");
+    return dialogText(node.children);
+  };
+  const renderDialog = (state, handlers = {}) => {
+    resetHooks(true);
+    return expand(
+      T.SelfUpdateDialog({
+        t: dialogT,
+        state,
+        onClose: handlers.onClose ?? (() => {}),
+        onConfirm: handlers.onConfirm ?? (() => {}),
+      })
+    );
+  };
+  const byClass = (tree, className) => collect(tree, (n) => n.props && n.props.className === className);
+
+  let confirmed = null;
+  let closed = 0;
+  const confirmTree = renderDialog(
+    { phase: "confirm", current: "1.9.0", target: "2.0.0", registry: "npm" },
+    { onConfirm: (state) => { confirmed = state; }, onClose: () => { closed += 1; } }
+  );
+  const confirmCard = byClass(confirmTree, "dsov-updCard dsov-updCard-confirm")[0];
+  assert.ok(confirmCard, "confirm dialog card renders");
+  assert.equal(confirmCard.props.role, "dialog");
+  assert.equal(confirmCard.props["aria-modal"], "true");
+  assert.equal(confirmCard.props["aria-label"], "update.confirmTitle(version=2.0.0)", "the title names the target version");
+  const confirmText = dialogText(confirmTree);
+  assert.ok(confirmText.includes("update.confirmText(current=1.9.0,version=2.0.0)"), "confirmation explains current and target");
+  assert.ok(confirmText.includes("v1.9.0") && confirmText.includes("v2.0.0"), "both versions are shown");
+  const primary = byClass(confirmTree, "dsov-updPrimary")[0];
+  assert.equal(dialogText(primary), "update.confirmAction", "confirm action button");
+  primary.props.onClick();
+  assert.deepEqual(confirmed, { phase: "confirm", current: "1.9.0", target: "2.0.0", registry: "npm" }, "confirming hands the checked state to the runner");
+  const cancel = byClass(confirmTree, "dsov-updSecondary").find((node) => dialogText(node) === "update.cancel");
+  assert.ok(cancel, "cancel button present");
+  cancel.props.onClick();
+  assert.equal(closed, 1, "cancel closes the dialog");
+
+  const manualTree = renderDialog({ phase: "manual", reason: "link" });
+  assert.equal(byClass(manualTree, "dsov-updCard dsov-updCard-manual")[0].props["aria-label"], "update.manualTitle", "manual dialog title");
+  const manualText = dialogText(manualTree);
+  assert.ok(manualText.includes("update.manualLink"), "a link install gets its own explanation");
+  assert.ok(manualText.includes("update.manualNote"), "the note warns that local sources stay untouched");
+  assert.ok(manualText.includes("update.copy"), "copy affordance present");
+  const code = byClass(manualTree, "dsov-updCode")[0];
+  assert.ok(code, "manual dialog prints commands");
+  const commandText = dialogText(code);
+  assert.ok(commandText.includes("dsh plugin --profile web remove dsh-conversation-overview"), "remove command printed");
+  assert.ok(commandText.includes("dsh plugin --profile web add dsh-conversation-overview@latest"), "install-latest command printed");
+  const releaseLink = collect(manualTree, (n) => n.type === "a")[0];
+  assert.equal(releaseLink.props.href, "https://github.com/LingF/dsh-conversation-overview/releases", "release notes link");
+  assert.ok(dialogText(renderDialog({ phase: "manual", reason: "git" })).includes("update.manualGit"), "git installs get their own explanation");
+  assert.ok(dialogText(renderDialog({ phase: "manual", reason: "missing" })).includes("update.manualUnavailable"), "unknown installs fall back to the generic explanation");
+
+  assert.ok(dialogText(renderDialog({ phase: "done", application: "applied", version: "2.0.0" })).includes("update.doneApplied(version=2.0.0)"), "applied shows the new version");
+  assert.ok(dialogText(renderDialog({ phase: "done", application: "restart-required", version: "2.0.0" })).includes("update.doneRestart(version=2.0.0)"), "restart-required asks for a restart");
+  assert.ok(dialogText(renderDialog({ phase: "current", version: "1.9.0" })).includes("update.latest(version=1.9.0)"), "current phase says the version is latest");
+
+  const errorTree = renderDialog({ phase: "error", message: "boom", manual: true });
+  assert.equal(byClass(errorTree, "dsov-updCard dsov-updCard-error")[0].props["aria-label"], "update.failed", "error dialog title");
+  assert.ok(dialogText(errorTree).includes("boom"), "the host message is shown");
+  assert.equal(byClass(errorTree, "dsov-updCode").length, 1, "a manual-capable error offers the manual commands");
+  const refusedTree = renderDialog({ phase: "error", message: "boom", manual: false });
+  assert.equal(byClass(refusedTree, "dsov-updCode").length, 0, "a host refusal shows no manual commands");
+  assert.deepEqual(byClass(refusedTree, "dsov-updFoot").map(dialogText), ["update.close"], "the error dialog can still be closed");
+
+  T.__setRuntime(null);
+}
 
 /* failed steps keep a short error excerpt for the stats-bar drill-down */
 {
@@ -2965,6 +3286,45 @@ try {
   upstream.closeAllConnections();
   await new Promise((resolve) => upstream.close(resolve));
 }
+
+/* The host names the profile it serves beside the config global; the client turns that
+ * name into the manual-update commands. A Host without profileContext keeps the
+ * client's own "web" fallback. */
+function injectedGlobals(profile) {
+  let listener = null;
+  hostModule.apply(
+    {
+      on: (event, handler) => {
+        if (event === "webserver/index-inject") listener = handler;
+        return () => {};
+      },
+      get: (name) => (name === "profileContext" ? profile : undefined),
+    },
+    HOST_CFG
+  );
+  assert.equal(typeof listener, "function", "apply registers the index-inject listener");
+  const table = [];
+  listener(table);
+  return table;
+}
+assert.deepEqual(
+  injectedGlobals({ name: "web-rel" }),
+  [
+    { kind: "global", name: "__DSH_CONVERSATION_OVERVIEW_CONFIG__", value: HOST_CFG },
+    { kind: "global", name: "__DSH_CONVERSATION_OVERVIEW_PROFILE__", value: "web-rel" },
+  ],
+  "the host injects the running profile next to the config"
+);
+assert.deepEqual(
+  injectedGlobals(undefined),
+  [{ kind: "global", name: "__DSH_CONVERSATION_OVERVIEW_CONFIG__", value: HOST_CFG }],
+  "no profileContext leaves the client's web fallback in charge"
+);
+assert.equal(
+  injectedGlobals({ name: "" }).filter((entry) => entry.name === "__DSH_CONVERSATION_OVERVIEW_PROFILE__").length,
+  0,
+  "an empty profile name is not injected"
+);
 
 /* ---- 23. 客户端记忆读取走同源代理：fetchVikingContent / fetchVikingDir --- */
 const realFetch = globalThis.fetch;

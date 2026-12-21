@@ -77,10 +77,36 @@ window.__ModuleLoader__.load({
     const RELEASE_TAGS_API_URL = "https://api.github.com/repos/LingF/dsh-conversation-overview/tags?per_page=100";
     const TAGS_URL = "https://github.com/LingF/dsh-conversation-overview/tags";
     /* keep in sync with package.json */
-    const PLUGIN_VERSION = "1.9.0";
+    const PLUGIN_VERSION = "1.10.0";
     const LATEST_CACHE_KEY = "dsh.conversationOverview.latestRelease";
     const LATEST_CACHE_TTL = 6 * 60 * 60 * 1000;
     const latestStore = { tag: null, via: "release", loaded: false, inflight: null };
+    /* The package name DSH's plugin manager knows this bundle by. */
+    const SELF_PACKAGE = "dsh-conversation-overview";
+    /* Fallback when the Host does not inject the name of the profile it serves. */
+    const SELF_UPDATE_PROFILE_FALLBACK = "web";
+    /* The Host injects the running profile's name next to the config global. */
+    const PROFILE_GLOBAL = "__DSH_CONVERSATION_OVERVIEW_PROFILE__";
+    const SELF_UPDATE_BUNDLE_TTL = 15 * 1000;
+    function selfUpdateProfile() {
+      try {
+        const injected = typeof globalThis === "undefined" ? undefined : globalThis[PROFILE_GLOBAL];
+        if (typeof injected === "string" && injected.trim() !== "") return injected.trim();
+      } catch (_unavailable) {
+        /* fall through to the fallback profile name */
+      }
+      return SELF_UPDATE_PROFILE_FALLBACK;
+    }
+    function selfUpdateManualCommands() {
+      const profile = selfUpdateProfile();
+      return [
+        `dsh plugin --profile ${profile} remove ${SELF_PACKAGE}`,
+        `dsh plugin --profile ${profile} add ${SELF_PACKAGE}@latest`,
+      ].join("\n");
+    }
+    /* Remote plugin-manager namespace, mounted lazily because it is an optional enhancement. */
+    const pluginManagerNamespace = { current: null };
+    const selfBundleStore = { at: 0, value: null, inflight: null };
 
     function compareVersions(left, right) {
       const parse = (value) =>
@@ -96,6 +122,15 @@ window.__ModuleLoader__.load({
         if (delta !== 0) return delta;
       }
       return 0;
+    }
+
+    /** Release tags may carry a leading v; labels and placeholders add exactly one. */
+    function bareVersion(value) {
+      return String(value).replace(/^v/i, "");
+    }
+
+    function displayVersion(value) {
+      return `v${bareVersion(value)}`;
     }
 
     function fetchLatestRelease() {
@@ -168,6 +203,455 @@ window.__ModuleLoader__.load({
       return typeof tag === "string" && compareVersions(tag, PLUGIN_VERSION) > 0 ? tag : null;
     }
 
+    /* ------------------------------------------------------------------ */
+    /* Self update                                                         */
+    /* ------------------------------------------------------------------ */
+
+    /** Mount the optional `remote.pluginManager` namespace; reads degrade to manual updates. */
+    function mountPluginManagerRemote(ctx) {
+      pluginManagerNamespace.current = null;
+      if (ctx === null || ctx === undefined || typeof ctx.inject !== "function") return;
+      const mount = (scoped) => {
+        let namespace = null;
+        try {
+          const direct = scoped["remote.pluginManager"];
+          if (isRecord(direct)) namespace = direct;
+        } catch (_flatNotInjected) {
+          namespace = null;
+        }
+        if (!isRecord(namespace)) {
+          try {
+            const remote = scoped.remote;
+            if (isRecord(remote) && isRecord(remote.pluginManager)) namespace = remote.pluginManager;
+          } catch (_nestedNotInjected) {
+            namespace = null;
+          }
+        }
+        pluginManagerNamespace.current = isRecord(namespace) ? namespace : null;
+        return () => {
+          pluginManagerNamespace.current = null;
+        };
+      };
+      try {
+        const fiber = ctx.inject(["remote", "remote.pluginManager"], mount);
+        if (fiber !== null && fiber !== undefined && typeof fiber.catch === "function") fiber.catch(() => {});
+      } catch (_unavailable) {
+        pluginManagerNamespace.current = null;
+      }
+    }
+
+    function pluginManagerRemote() {
+      const namespace = pluginManagerNamespace.current;
+      return isRecord(namespace) ? namespace : null;
+    }
+
+    /** Fold the generated Remote's `{ ok, value | error }` into one simple outcome. */
+    function remoteResult(answer) {
+      if (isRecord(answer) && typeof answer.ok === "boolean") {
+        return answer.ok === true ? { ok: true, value: answer.value } : { ok: false, error: answer.error };
+      }
+      return { ok: true, value: answer };
+    }
+
+    function errorText(error, fallback) {
+      if (typeof error === "string" && error !== "") return error;
+      if (isRecord(error)) {
+        if (typeof error.message === "string" && error.message !== "") return error.message;
+        if (typeof error.diagnostic === "string" && error.diagnostic !== "") return error.diagnostic;
+        if (typeof error.code === "string" && error.code !== "") return error.code;
+      }
+      return fallback;
+    }
+
+    /** The newest installable release DSH itself would choose from a registry version list. */
+    function updateCandidateOf(list) {
+      if (!isRecord(list) || list.status !== "listed" || !Array.isArray(list.versions)) return null;
+      const found = list.versions.find(
+        (entry) =>
+          isRecord(entry) &&
+          entry.bundle === true &&
+          entry.incompatible == null &&
+          entry.deprecated === undefined &&
+          entry.prerelease !== true
+      );
+      return found === undefined ? null : found;
+    }
+
+    /** The DSH bundle entry for this plugin, cached briefly because every update entry asks. */
+    function loadSelfBundle() {
+      const remote = pluginManagerRemote();
+      if (remote === null || typeof remote.listBundles !== "function") return Promise.resolve({ ok: false, error: "unavailable" });
+      const now = Date.now();
+      if (selfBundleStore.value !== null && now - selfBundleStore.at < SELF_UPDATE_BUNDLE_TTL) {
+        return Promise.resolve({ ok: true, value: selfBundleStore.value });
+      }
+      if (selfBundleStore.inflight !== null) return selfBundleStore.inflight;
+      const pending = Promise.resolve()
+        .then(() => remote.listBundles())
+        .then((answer) => {
+          const result = remoteResult(answer);
+          if (!result.ok) return result;
+          const list = Array.isArray(result.value) ? result.value : [];
+          const found = list.find((bundle) => isRecord(bundle) && bundle.name === SELF_PACKAGE);
+          selfBundleStore.at = Date.now();
+          selfBundleStore.value = found === undefined ? null : found;
+          return { ok: true, value: selfBundleStore.value };
+        })
+        .catch((error) => ({ ok: false, error }));
+      selfBundleStore.inflight = pending;
+      pending.then(
+        () => {
+          if (selfBundleStore.inflight === pending) selfBundleStore.inflight = null;
+        },
+        () => {
+          if (selfBundleStore.inflight === pending) selfBundleStore.inflight = null;
+        }
+      );
+      return pending;
+    }
+
+    /** Ask the Host what an update would do here: update, nothing newer, or a manual path. */
+    async function inspectSelfUpdate() {
+      const remote = pluginManagerRemote();
+      const t = translate;
+      if (remote === null || typeof remote.listBundles !== "function") return { phase: "manual", reason: "unavailable" };
+      let bundlesAnswer;
+      try {
+        bundlesAnswer = await remote.listBundles();
+      } catch (error) {
+        return { phase: "error", message: errorText(error, t("update.failed")), manual: false };
+      }
+      const bundles = remoteResult(bundlesAnswer);
+      if (!bundles.ok) return { phase: "error", message: errorText(bundles.error, t("update.failed")), manual: false };
+      const list = Array.isArray(bundles.value) ? bundles.value : [];
+      const bundle = list.find((entry) => isRecord(entry) && entry.name === SELF_PACKAGE) ?? null;
+      if (bundle === null) return { phase: "manual", reason: "missing" };
+      selfBundleStore.at = Date.now();
+      selfBundleStore.value = bundle;
+      if (bundle.update === "registry" && typeof remote.listVersions === "function") {
+        let versionsAnswer;
+        try {
+          versionsAnswer = await remote.listVersions(SELF_PACKAGE, {});
+        } catch (error) {
+          return { phase: "error", message: errorText(error, t("update.failed")), manual: true };
+        }
+        const versions = remoteResult(versionsAnswer);
+        if (!versions.ok) return { phase: "error", message: errorText(versions.error, t("update.failed")), manual: true };
+        const versionList = versions.value;
+        if (!isRecord(versionList) || versionList.status !== "listed") {
+          return {
+            phase: "manual",
+            reason: "refused",
+            detail: isRecord(versionList) && typeof versionList.reason === "string" ? versionList.reason : "",
+          };
+        }
+        const installed = typeof versionList.installed === "string" && versionList.installed !== "" ? versionList.installed : PLUGIN_VERSION;
+        const candidate = updateCandidateOf(versionList);
+        if (candidate === null) return { phase: "current", version: installed };
+        const registry = typeof versionList.registry === "string" && versionList.registry !== "" ? versionList.registry : null;
+        return { phase: "confirm", current: installed, target: candidate.version, registry };
+      }
+      if (bundle.update === "git") return { phase: "manual", reason: "git" };
+      return { phase: "manual", reason: typeof bundle.source === "string" && bundle.source.startsWith("link:") ? "link" : "unavailable" };
+    }
+
+    /** Run DSH's plugin-manager update and keep its outcome in the dialog's terms. */
+    async function runSelfUpdate(state) {
+      const remote = pluginManagerRemote();
+      const t = translate;
+      if (remote === null || typeof remote.updateBundle !== "function") {
+        return { phase: "error", message: t("update.unavailable"), manual: true };
+      }
+      const options = state.registry === null || state.registry === undefined ? {} : { registry: state.registry };
+      let answer;
+      try {
+        answer = await remote.updateBundle(SELF_PACKAGE, state.target, options);
+      } catch (error) {
+        return { phase: "error", message: errorText(error, t("update.failed")), manual: true };
+      }
+      const result = remoteResult(answer);
+      if (!result.ok) return { phase: "error", message: errorText(result.error, t("update.failed")), manual: true };
+      const value = result.value;
+      const change = isRecord(value) && isRecord(value.result) ? value.result : isRecord(value) ? value : null;
+      const application = change !== null && typeof change.application === "string" ? change.application : "";
+      if (application === "applied" || application === "restart-required") {
+        return {
+          phase: "done",
+          target: state.target,
+          application,
+          version: change !== null && typeof change.version === "string" && change.version !== "" ? change.version : state.target,
+        };
+      }
+      return {
+        phase: "error",
+        message: errorText(change !== null ? change.error : undefined, t("update.failed")),
+        manual: true,
+      };
+    }
+
+    function UpdateIcon({ size = 13 }) {
+      return svg(size, undefined, [
+        h("path", { key: "a", d: "M12.9 7.6a5 5 0 1 1-1.5-3.5", stroke: "currentColor", strokeWidth: 1.2, strokeLinecap: "round" }),
+        h("path", { key: "b", d: "M13.1 2.1v3h-3", stroke: "currentColor", strokeWidth: 1.2, strokeLinecap: "round", strokeLinejoin: "round" }),
+      ]);
+    }
+
+    function UpdateManualCommands({ t }) {
+      const [copied, setCopied] = React.useState(false);
+      const commands = selfUpdateManualCommands();
+      const copy = () => {
+        try {
+          const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
+          if (clipboard !== undefined && clipboard !== null && typeof clipboard.writeText === "function") {
+            Promise.resolve(clipboard.writeText(commands)).then(
+              () => setCopied(true),
+              () => setCopied(false)
+            );
+          }
+        } catch (_unavailable) {
+          /* clipboard access is best-effort */
+        }
+      };
+      return h(
+        React.Fragment,
+        null,
+        h("pre", { className: "dsov-updCode" }, commands),
+        h(
+          "div",
+          { className: "dsov-updRow" },
+          h("button", { type: "button", className: "dsov-updSecondary dsov-updSmall", onClick: copy }, copied ? t("update.copied") : t("update.copy")),
+          h("a", { className: "dsov-updLink", href: RELEASES_URL, target: "_blank", rel: "noreferrer" }, t("update.release"))
+        ),
+        h("p", { className: "dsov-updNote" }, t("update.manualNote"))
+      );
+    }
+
+    function SelfUpdateDialog({ t, state, onClose, onConfirm }) {
+      React.useEffect(() => {
+        if (typeof document === "undefined" || typeof document.addEventListener !== "function") return undefined;
+        const onKey = (event) => {
+          if (event.key === "Escape" && state.phase !== "running") onClose();
+        };
+        document.addEventListener("keydown", onKey);
+        return () => document.removeEventListener("keydown", onKey);
+      }, [state.phase, onClose]);
+      let title = t("update.title");
+      let body = null;
+      let footer = null;
+      const closeButton = h("button", { type: "button", className: "dsov-updSecondary", onClick: onClose }, t("update.close"));
+      if (state.phase === "checking") {
+        title = t("update.checkingTitle");
+        body = h(
+          "div",
+          { className: "dsov-updProgress" },
+          h("span", { className: "dsov-updSpinner", "aria-hidden": "true" }),
+          h("span", null, t("update.checking"))
+        );
+        footer = closeButton;
+      } else if (state.phase === "confirm") {
+        title = t("update.confirmTitle", { version: bareVersion(state.target) });
+        body = h(
+          React.Fragment,
+          null,
+          h("p", { className: "dsov-updText" }, t("update.confirmText", { current: bareVersion(state.current), version: bareVersion(state.target) })),
+          h(
+            "div",
+            { className: "dsov-updVersions" },
+            h("span", null, displayVersion(state.current)),
+            h("span", { className: "dsov-updArrow", "aria-hidden": "true" }, "→"),
+            h("span", { className: "dsov-updTarget" }, displayVersion(state.target))
+          )
+        );
+        footer = h(
+          React.Fragment,
+          null,
+          h("button", { type: "button", className: "dsov-updSecondary", onClick: onClose }, t("update.cancel")),
+          h("button", { type: "button", className: "dsov-updPrimary", onClick: () => onConfirm(state) }, t("update.confirmAction"))
+        );
+      } else if (state.phase === "running") {
+        title = t("update.running", { version: bareVersion(state.target) });
+        body = h(
+          "div",
+          { className: "dsov-updProgress" },
+          h("span", { className: "dsov-updSpinner", "aria-hidden": "true" }),
+          h("span", null, t("update.runningHint"))
+        );
+      } else if (state.phase === "done") {
+        body = h(
+          "p",
+          { className: "dsov-updOk" },
+          t(state.application === "restart-required" ? "update.doneRestart" : "update.doneApplied", { version: bareVersion(state.version ?? state.target) })
+        );
+        footer = closeButton;
+      } else if (state.phase === "current") {
+        title = t("update.checkingTitle");
+        body = h("p", { className: "dsov-updText" }, t("update.latest", { version: bareVersion(state.version ?? PLUGIN_VERSION) }));
+        footer = closeButton;
+      } else if (state.phase === "manual") {
+        title = t("update.manualTitle");
+        body = h(
+          React.Fragment,
+          null,
+          h(
+            "p",
+            { className: "dsov-updText" },
+            t(state.reason === "link" ? "update.manualLink" : state.reason === "git" ? "update.manualGit" : "update.manualUnavailable")
+          ),
+          h(UpdateManualCommands, { t })
+        );
+        footer = closeButton;
+      } else {
+        title = t("update.failed");
+        body = h(
+          React.Fragment,
+          null,
+          h("p", { className: "dsov-updErr" }, state.message || t("update.failed")),
+          state.manual === false ? null : h(UpdateManualCommands, { t })
+        );
+        footer = closeButton;
+      }
+      return renderOverlay(
+        h(
+          "div",
+          {
+            className: "dsov-updOverlay",
+            onMouseDown: (event) => {
+              if (event.target === event.currentTarget && state.phase !== "running") onClose();
+            },
+          },
+          h(
+            "div",
+            { className: `dsov-updCard dsov-updCard-${state.phase}`, role: "dialog", "aria-modal": "true", "aria-label": title },
+            h(
+              "div",
+              { className: "dsov-updTitle" },
+              h(UpdateIcon, { size: 14 }),
+              h("span", null, title),
+              h(
+                "button",
+                { type: "button", className: "dsov-updClose", "aria-label": t("update.close"), title: t("update.close"), onClick: onClose },
+                "×"
+              )
+            ),
+            body,
+            footer === null ? null : h("div", { className: "dsov-updFoot" }, footer)
+          )
+        )
+      );
+    }
+
+    /**
+     * One "update" affordance with its own dialog. `variant: "detail"` renders inside a plugin
+     * detail page's head actions; `"pill"` is the compact capsule used on the overview toolbar
+     * and the settings version row. A null version hides the button until a release is known.
+     */
+    function SelfUpdateButton(props) {
+      const t = typeof props.t === "function" ? props.t : translate;
+      const tag = useLatestVersion();
+      const [dialog, setDialog] = React.useState(null);
+      const runId = React.useRef(0);
+      React.useEffect(
+        () => () => {
+          runId.current += 1;
+        },
+        []
+      );
+      const open = () => {
+        const id = runId.current + 1;
+        runId.current = id;
+        setDialog({ phase: "checking" });
+        inspectSelfUpdate().then(
+          (next) => {
+            if (runId.current === id) setDialog(next);
+          },
+          (error) => {
+            if (runId.current === id) setDialog({ phase: "error", message: errorText(error, t("update.failed")), manual: true });
+          }
+        );
+      };
+      const close = () => {
+        runId.current += 1;
+        setDialog(null);
+      };
+      const confirm = (state) => {
+        const id = runId.current + 1;
+        runId.current = id;
+        setDialog({ phase: "running", target: state.target });
+        runSelfUpdate(state).then(
+          (next) => {
+            if (next.phase === "done" && next.application === "applied" && typeof window !== "undefined" && typeof window.setTimeout === "function") {
+              window.setTimeout(() => {
+                try {
+                  window.location.reload();
+                } catch (_cannotReload) {
+                  /* the new version is already installed; a manual refresh finishes applying it */
+                }
+              }, 1200);
+            }
+            if (runId.current === id) setDialog(next);
+          },
+          (error) => {
+            if (runId.current === id) setDialog({ phase: "error", message: errorText(error, t("update.failed")), manual: true });
+          }
+        );
+      };
+      if (tag === null && dialog === null) return null;
+      const title = tag === null ? t("update.action") : t("update.tip", { version: displayVersion(tag) });
+      const button =
+        props.variant === "detail"
+          ? h(
+              "button",
+              { type: "button", className: "dsov-headAction", title, "aria-label": title, onClick: open },
+              h(UpdateIcon, { size: 12 }),
+              h("span", null, t("update.action"))
+            )
+          : h(
+              "button",
+              { type: "button", className: "dsov-updPill", title, "aria-label": title, onClick: open },
+              h(UpdateIcon, { size: 12 }),
+              h("span", null, t("update.action")),
+              tag === null ? null : h("span", { className: "dsov-updVer" }, `↑ ${displayVersion(tag)}`)
+            );
+      return h(
+        React.Fragment,
+        null,
+        button,
+        dialog === null ? null : h(SelfUpdateDialog, { t, state: dialog, onClose: close, onConfirm: confirm })
+      );
+    }
+
+    /**
+     * Detail-page head action. DSH's own update button already covers registry and Git packages;
+     * this one fills the gap for local/linked installs and offers the manual update steps.
+     */
+    function SelfUpdateDetailAction(props) {
+      const t = typeof props.t === "function" ? props.t : translate;
+      const subject = props.subject;
+      const related = isOverviewSubject(subject);
+      const tag = useLatestVersion();
+      const [bundle, setBundle] = React.useState(undefined);
+      React.useEffect(() => {
+        if (tag === null || !related) return undefined;
+        let cancelled = false;
+        loadSelfBundle().then(
+          (result) => {
+            if (cancelled) return;
+            setBundle(result.ok ? result.value ?? null : null);
+          },
+          () => {
+            if (!cancelled) setBundle(null);
+          }
+        );
+        return () => {
+          cancelled = true;
+        };
+      }, [tag, related]);
+      if (tag === null || !related || bundle === undefined) return null;
+      /* The detail page's own update control covers packages DSH can update itself. */
+      if (isRecord(subject) && subject.kind === "bundle" && isRecord(bundle) && (bundle.update === "registry" || bundle.update === "git")) return null;
+      return h(SelfUpdateButton, { t, variant: "detail" });
+    }
+
     /* The plugin-manager renders every detail.badge entry on every page; only answer for ours. */
     function isOverviewSubject(subject) {
       if (!isRecord(subject)) return false;
@@ -176,6 +660,10 @@ window.__ModuleLoader__.load({
         const row = isRecord(subject.row) ? subject.row : null;
         const pkg = isRecord(subject.pkg) ? subject.pkg : null;
         return (row !== null && String(row.rowId ?? "").indexOf("conversation-overview") !== -1) || (pkg !== null && String(pkg.name ?? "").indexOf("conversation-overview") !== -1);
+      }
+      if (subject.kind === "bundle") {
+        const pkg = isRecord(subject.pkg) ? subject.pkg : null;
+        return pkg !== null && String(pkg.name ?? "").indexOf("conversation-overview") !== -1;
       }
       return false;
     }
@@ -192,7 +680,7 @@ window.__ModuleLoader__.load({
           rel: "noreferrer",
           title: translate("settings.latestTitle"),
         },
-        `${translate("settings.latestBadge")} ${tag}`
+        `${translate("settings.latestBadge")} ${displayVersion(tag)}`
       );
     }
 
@@ -211,9 +699,10 @@ window.__ModuleLoader__.load({
                 rel: "noreferrer",
                 title: t("settings.latestTitle"),
               },
-              `${t("settings.latestBadge")} ${tag}`
+              `${t("settings.latestBadge")} ${displayVersion(tag)}`
             )
           : null,
+        tag !== null ? h(SelfUpdateButton, { t, variant: "pill" }) : null,
         h("span", null, `${t("settings.currentVersion")} v${PLUGIN_VERSION}`)
       );
     }
@@ -295,6 +784,31 @@ window.__ModuleLoader__.load({
       "settings.currentVersion": "当前版本",
       "settings.latestBadge": "新版本",
       "settings.latestTitle": "在 GitHub 查看最新版本",
+      "update.title": "更新对话概览",
+      "update.action": "更新",
+      "update.tip": "新版本 {version} 可用，点击更新",
+      "update.checkingTitle": "检查更新",
+      "update.checking": "正在检查更新…",
+      "update.confirmTitle": "发现新版本 v{version}",
+      "update.confirmText": "当前 v{current}，将更新到 v{version}。更新期间插件会暂时停用并重新加载，完成后页面会自动刷新；若新版本改动了宿主端，仍需重启 dsh。",
+      "update.cancel": "取消",
+      "update.confirmAction": "立即更新",
+      "update.running": "正在更新到 v{version}…",
+      "update.runningHint": "请稍候，插件可能会短暂消失。",
+      "update.doneApplied": "已更新到 v{version}，页面即将刷新。",
+      "update.doneRestart": "已安装 v{version}，请重启 dsh 后生效。",
+      "update.close": "关闭",
+      "update.failed": "更新失败",
+      "update.latest": "已是最新版本（v{version}）。",
+      "update.manualTitle": "手动更新",
+      "update.manualLink": "当前是本地链接（link:）安装，DSH 无法在线更新。请在终端执行以下命令：",
+      "update.manualGit": "当前是 Git 安装，DSH 无法在线更新。请在终端执行以下命令：",
+      "update.manualUnavailable": "当前无法通过 DSH 在线更新。请在终端执行以下命令：",
+      "update.manualNote": "本地源码不会被修改；执行后重启 dsh。若 profile 不叫 web，请替换 --profile 后的值。",
+      "update.copy": "复制命令",
+      "update.copied": "已复制",
+      "update.release": "查看发布说明",
+      "update.unavailable": "当前 DSH 未提供在线更新接口。",
       "settings.feedbackGroup": "反馈",
       "settings.feedback": "问题反馈（GitHub Issues）",
       "settings.fullHeightRow": "分区完整展示（不限高）",
@@ -655,6 +1169,31 @@ window.__ModuleLoader__.load({
       "settings.currentVersion": "Current version",
       "settings.latestBadge": "New version",
       "settings.latestTitle": "View the latest release on GitHub",
+      "update.title": "Update Conversation Overview",
+      "update.action": "Update",
+      "update.tip": "Version {version} is available — click to update",
+      "update.checkingTitle": "Check for updates",
+      "update.checking": "Checking for updates…",
+      "update.confirmTitle": "Version v{version} is available",
+      "update.confirmText": "You are on v{current}. Update to v{version}? The plugin briefly stops and reloads, and the page refreshes when it finishes. Restart dsh too if the release changed the host side.",
+      "update.cancel": "Cancel",
+      "update.confirmAction": "Update now",
+      "update.running": "Updating to v{version}…",
+      "update.runningHint": "Please wait; the plugin may disappear briefly.",
+      "update.doneApplied": "Updated to v{version}. The page will refresh.",
+      "update.doneRestart": "Installed v{version}. Restart dsh to apply it.",
+      "update.close": "Close",
+      "update.failed": "Update failed",
+      "update.latest": "You are on the latest version (v{version}).",
+      "update.manualTitle": "Update manually",
+      "update.manualLink": "This plugin is installed from a local link, so DSH cannot update it online. Run these commands in a terminal:",
+      "update.manualGit": "This plugin is installed from Git, so DSH cannot update it online. Run these commands in a terminal:",
+      "update.manualUnavailable": "DSH cannot update this plugin online here. Run these commands in a terminal:",
+      "update.manualNote": "Your local sources are not modified. Restart dsh afterwards; replace web when your profile has another name.",
+      "update.copy": "Copy commands",
+      "update.copied": "Copied",
+      "update.release": "Release notes",
+      "update.unavailable": "This DSH does not expose online plugin updates.",
       "settings.feedbackGroup": "Feedback",
       "settings.feedback": "Report an issue (GitHub Issues)",
       "settings.fullHeightRow": "Show sections in full (no max height)",
@@ -8179,7 +8718,7 @@ function FileTypeIcon(props) {
                   "div",
                   { className: "dsov-turnbar" },
                   statsBar !== null ? h("div", { className: "dsov-turnbarScroll" }, statsBar) : null,
-                  scopeSelect !== null ? h("div", { className: "dsov-turnbarFixed" }, scopeSelect) : null
+                  scopeSelect !== null ? h("div", { className: "dsov-turnbarFixed" }, h(SelfUpdateButton, { t }), scopeSelect) : null
                 ),
                 timelineRow
               )
@@ -8196,6 +8735,7 @@ function FileTypeIcon(props) {
                   h(
                     "div",
                     { className: "dsov-toolbarFixed" },
+                    h(SelfUpdateButton, { t }),
                     scopeSelect,
                     cfg.placement === "conversation"
                       ? null
@@ -9316,7 +9856,7 @@ html[data-dsov-quicknav="off"] nav:has(button[data-index][aria-label]),html[data
 .dsov-filterBtn[data-active=true]{color:var(--dsw-alias-brand-primary);border-color:color-mix(in srgb,var(--dsw-alias-brand-primary) 45%,transparent);background:color-mix(in srgb,var(--dsw-alias-brand-primary) 8%,transparent)}
 .dsov-turnbar{display:flex;justify-content:flex-start;align-items:center;gap:8px;padding:0}
 .dsov-turnbarScroll{flex:1 1 auto;min-width:0;display:flex;align-items:center;overflow-x:auto;overflow-y:hidden;padding-bottom:5px}
-.dsov-turnbarFixed{flex:none;display:flex;align-items:center;margin-left:auto;padding-bottom:5px}
+.dsov-turnbarFixed{flex:none;display:flex;align-items:center;gap:8px;margin-left:auto;padding-bottom:5px}
 .dsov-panel .dsov-turnbarWrap{position:relative;z-index:5;margin:-14px -16px 0;padding:8px 16px 3px;background:transparent;transition:background-color .18s ease,box-shadow .18s ease}
 .dsov-panel .dsov-turnbarWrap[data-stuck=true]{background:var(--dsw-specific-sidebar-fill,var(--dsw-alias-bg-base));box-shadow:0 6px 10px -8px color-mix(in srgb,var(--dsw-alias-label-primary) 25%,transparent)}
 .dsov-view .dsov-toolbarWrap{position:relative;z-index:4;margin:-20px -28px 0;padding:10px 28px 5px;background:transparent;transition:background-color .18s ease,box-shadow .18s ease}
@@ -9339,6 +9879,36 @@ html[data-dsov-quicknav="off"] nav:has(button[data-index][aria-label]),html[data
 .dsov-newVer{display:inline-flex;align-items:center;flex:none;padding:1px 8px;border-radius:999px;font-size:11px;line-height:18px;text-decoration:none;white-space:nowrap;color:var(--dsw-alias-brand-primary);background:color-mix(in srgb,var(--dsw-alias-brand-primary) 10%,transparent);border:.5px solid color-mix(in srgb,var(--dsw-alias-brand-primary) 40%,transparent)}
 .dsov-newVer:hover{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 18%,transparent)}
 .dsov-set-ver{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dsw-alias-label-secondary);padding:3px 0}
+.dsov-updPill{flex:none;display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 9px;border-radius:999px;border:.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);font:inherit;font-size:11.5px;line-height:1;cursor:pointer;white-space:nowrap}
+.dsov-updPill:hover{color:var(--dsw-alias-brand-primary);border-color:color-mix(in srgb,var(--dsw-alias-brand-primary) 45%,transparent)}
+.dsov-updVer{font-variant-numeric:tabular-nums;font-weight:600}
+.dsov-updOverlay{position:fixed;inset:0;z-index:90;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(0,0,0,.34);pointer-events:auto}
+.dsov-updCard{box-sizing:border-box;width:min(460px,100%);max-height:min(82vh,620px);overflow-y:auto;padding:15px 17px 13px;border-radius:12px;background:var(--dsw-alias-bg-layer-1);border:.5px solid var(--dsw-alias-border-l2);box-shadow:0 18px 48px rgba(0,0,0,.30);color:var(--dsw-alias-label-primary);font-size:12.5px;line-height:1.55;pointer-events:auto;user-select:text}
+.dsov-updTitle{display:flex;align-items:center;gap:7px;margin:0 0 10px;font-size:13.5px;font-weight:600}
+.dsov-updClose{margin-left:auto;width:22px;height:22px;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);font-size:15px;line-height:1;cursor:pointer}
+.dsov-updClose:hover{background:var(--dsw-alias-bg-layer-3);color:var(--dsw-alias-label-primary)}
+.dsov-updText{margin:0 0 8px;color:var(--dsw-alias-label-secondary)}
+.dsov-updNote{margin:8px 0 0;font-size:11px;color:var(--dsw-alias-label-tertiary)}
+.dsov-updVersions{display:flex;align-items:center;gap:8px;margin:10px 0 2px;font-size:13px;font-variant-numeric:tabular-nums}
+.dsov-updArrow{color:var(--dsw-alias-label-tertiary)}
+.dsov-updTarget{font-weight:600;color:var(--dsw-alias-brand-primary)}
+.dsov-updCode{margin:8px 0;padding:8px 10px;border-radius:8px;background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10.5px;line-height:1.6;white-space:pre;overflow-x:auto;word-break:normal;user-select:all;color:var(--dsw-alias-label-primary)}
+.dsov-updRow{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:4px 0 0}
+.dsov-updLink{color:var(--dsw-alias-link,var(--dsw-alias-brand-primary));text-decoration:none;font-size:11.5px}
+.dsov-updLink:hover{text-decoration:underline}
+.dsov-updFoot{display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:14px}
+.dsov-updPrimary{height:28px;padding:0 12px;border:0;border-radius:8px;background:var(--dsw-alias-brand-primary);color:var(--dsw-alias-label-onbrand,#fff);font:inherit;font-size:12px;cursor:pointer}
+.dsov-updPrimary:hover{filter:brightness(1.06)}
+.dsov-updSecondary{height:28px;padding:0 12px;border:.5px solid var(--dsw-alias-border-l2);border-radius:8px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;cursor:pointer}
+.dsov-updSecondary:hover{background:var(--dsw-alias-interactive-bg-hover)}
+.dsov-updSmall{height:24px;padding:0 9px;font-size:11.5px}
+.dsov-updProgress{display:flex;align-items:center;gap:8px;color:var(--dsw-alias-label-secondary);padding:2px 0 4px}
+.dsov-updSpinner{width:13px;height:13px;flex:none;border:1.5px solid color-mix(in srgb,var(--dsw-alias-label-secondary) 30%,transparent);border-top-color:var(--dsw-alias-brand-primary);border-radius:50%;animation:dsov-upd-spin .8s linear infinite}
+@keyframes dsov-upd-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion: reduce){.dsov-updSpinner{animation:none}}
+.dsov-updErr{margin:0 0 8px;color:var(--dsw-alias-state-error-primary,#ff453a);white-space:pre-wrap;word-break:break-word}
+.dsov-updOk{margin:2px 0;color:var(--dsw-alias-state-success-primary,#2ea36a)}
+.dsov-updCard-running .dsov-updClose{display:none}
 .dsov-fileMenu{position:fixed;z-index:80;min-width:190px;max-width:260px;max-height:320px;overflow-y:auto;padding:4px;border-radius:9px;background:var(--dsw-alias-bg-layer-1);border:.5px solid var(--dsw-alias-border-l1);box-shadow:0 10px 30px rgba(0,0,0,.30)}
 .dsov-fileMenuItem{display:flex;align-items:center;gap:7px;width:100%;padding:5px 8px;border:none;margin:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-primary);font-family:inherit;font-size:12px;line-height:18px;text-align:left;cursor:pointer}
 .dsov-fileMenuItem:hover{background:var(--dsw-alias-bg-layer-2)}
@@ -10479,6 +11049,7 @@ html[data-dsov-quicknav="off"] nav:has(button[data-index][aria-label]),html[data
     function apply(ctx) {
       runtime = { ctx, t: ctx.locale.bind(NS) };
       mountDesktopRemote(ctx);
+      mountPluginManagerRemote(ctx);
 
       ctx.effect(() => ctx.locale.register(NS, { zh, en }), "conversation-overview: dictionaries");
 
@@ -10865,6 +11436,24 @@ html[data-dsov-quicknav="off"] nav:has(button[data-index][aria-label]),html[data
       ctx.effect(
         () =>
           ctx.slots.inject(
+            "plugins.detail.actions",
+            () =>
+              ctx.slots.register(
+                {
+                  name: "plugins.detail.actions",
+                  id: "dsov-self-update",
+                  order: 90,
+                  locale: NS,
+                },
+                SelfUpdateDetailAction
+              )
+          ),
+        "conversation-overview: self update action"
+      );
+
+      ctx.effect(
+        () =>
+          ctx.slots.inject(
             "plugins.row.config",
             () =>
               ctx.slots.register(
@@ -10980,6 +11569,19 @@ html[data-dsov-quicknav="off"] nav:has(button[data-index][aria-label]),html[data
       hostService,
       hostSessionRemote,
       mountDesktopRemote,
+      mountPluginManagerRemote,
+      pluginManagerRemote,
+      loadSelfBundle,
+      inspectSelfUpdate,
+      runSelfUpdate,
+      updateCandidateOf,
+      isOverviewSubject,
+      SelfUpdateButton,
+      SelfUpdateDialog,
+      SelfUpdateDetailAction,
+      SELF_UPDATE_MANUAL_COMMANDS: selfUpdateManualCommands,
+      selfUpdateManualCommands,
+      selfUpdateProfile,
       desktopCanOpen,
       sessionListRow,
       sessionListStore,
